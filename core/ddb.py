@@ -234,3 +234,41 @@ def active_incident_key(repo_id: str) -> tuple[str, str]:
 
 def incident_key(repo_id: str, incident_id: str) -> tuple[str, str]:
     return f"REPO#{repo_id}", f"INCIDENT#{incident_id}"
+
+
+def verify_repo_installation_binding(
+    store: DynamoDBStore,
+    repo_id: str,
+    installation_id: int,
+) -> None:
+    """Verify that `installation_id` matches the trusted `REPO#{repo_id} / META` record.
+
+    Fails closed by raising AuthorizationError if the repo metadata is missing,
+    lacks an installation_id, does not match, or cannot be verified.
+    """
+    from core.errors import AuthorizationError
+
+    if not repo_id or not str(repo_id).strip():
+        raise AuthorizationError("Missing repo_id for installation binding check")
+    if installation_id <= 0:
+        raise AuthorizationError("Invalid installation_id for installation binding check")
+
+    pk, sk = repo_meta_key(str(repo_id))
+    meta = store.get_item(pk, sk, consistent_read=True)
+    if meta is None:
+        raise AuthorizationError(
+            f"Repository metadata not found for repo_id='{repo_id}' (fail closed)"
+        )
+    stored_raw = meta.get("installation_id")
+    if stored_raw is None or str(stored_raw).strip() == "":
+        raise AuthorizationError(
+            f"Repository metadata missing installation_id for repo_id='{repo_id}'"
+        )
+    try:
+        stored_id = int(stored_raw)
+    except (TypeError, ValueError) as exc:
+        raise AuthorizationError(
+            f"Malformed stored installation_id for repo_id='{repo_id}'"
+        ) from exc
+    if stored_id != int(installation_id):
+        raise AuthorizationError(f"Installation ID mismatch for repo_id='{repo_id}' (fail closed)")

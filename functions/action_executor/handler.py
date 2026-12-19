@@ -221,8 +221,8 @@ def execute_proposal(
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """AWS Lambda entry point to validate, rate-limit, and execute an ActionProposal."""
     from core.config import Config, HolidayModeConfig, RuntimeSettings
-    from core.ddb import BotoDynamoDBStore
-    from core.errors import ExternalServiceError
+    from core.ddb import BotoDynamoDBStore, verify_repo_installation_binding
+    from core.errors import AuthorizationError, ExternalServiceError
     from core.github_client import GitHubRESTClient, mint_installation_token
     from core.ids import reset_correlation_id, set_correlation_id
     from core.logging import get_logger, log_event
@@ -256,6 +256,23 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             log_event(logger, 40, "Missing REPOPILOT_GITHUB_APP_ID configuration")
             return {"ok": False, "error": "server_misconfigured"}
 
+        store = BotoDynamoDBStore(
+            settings.ddb_table_name,
+            region_name=settings.aws_region,
+            endpoint_url=settings.aws_endpoint_url,
+        )
+        try:
+            verify_repo_installation_binding(store, ctx.repo_id, installation_id)
+        except AuthorizationError as exc:
+            log_event(
+                logger,
+                30,
+                "Rejected action_executor installation binding mismatch",
+                repo_id=ctx.repo_id,
+                error=str(exc),
+            )
+            return {"ok": False, "error": "installation_binding_invalid", "message": str(exc)}
+
         try:
             private_key_pem = get_secret_string(
                 settings.github_app_key_secret_name,
@@ -272,11 +289,6 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             log_event(logger, 40, "Failed to obtain GitHub write token", error=str(exc))
             raise
 
-        store = BotoDynamoDBStore(
-            settings.ddb_table_name,
-            region_name=settings.aws_region,
-            endpoint_url=settings.aws_endpoint_url,
-        )
         incident_level = get_active_incident_level(store, ctx.repo_id)
         out_guards: list[OutputGuard] = [
             CommentFilterGuard(

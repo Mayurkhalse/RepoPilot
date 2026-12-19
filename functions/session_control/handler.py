@@ -365,7 +365,7 @@ def handle_slash_command(
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """AWS Lambda entry point for slash-command and control-plane session operations."""
     from core.config import Config, HolidayModeConfig, RuntimeSettings
-    from core.ddb import BotoDynamoDBStore
+    from core.ddb import BotoDynamoDBStore, verify_repo_installation_binding
     from core.github_client import GitHubRESTClient, mint_installation_token
     from core.s3 import BotoS3Store
     from core.secrets import get_secret_string
@@ -378,6 +378,18 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     if not settings.github_app_id:
         return {"ok": False, "error": "server_misconfigured"}
 
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    try:
+        verify_repo_installation_binding(
+            store, str(event["repo_id"]), int(event["installation_id"])
+        )
+    except AuthorizationError as exc:
+        return {"ok": False, "error": "installation_binding_invalid", "message": str(exc)}
+
     private_key_pem = get_secret_string(
         settings.github_app_key_secret_name,
         region_name=settings.aws_region,
@@ -388,11 +400,6 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         private_key_pem,
         int(event["installation_id"]),
         permissions={"metadata": "read", "members": "read", "issues": "read"},
-    )
-    store = BotoDynamoDBStore(
-        settings.ddb_table_name,
-        region_name=settings.aws_region,
-        endpoint_url=settings.aws_endpoint_url,
     )
     object_store = BotoS3Store(
         settings.s3_bucket_name,

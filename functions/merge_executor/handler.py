@@ -224,7 +224,8 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
     from typing import Any
 
     from core.config import RuntimeSettings
-    from core.ddb import BotoDynamoDBStore
+    from core.ddb import BotoDynamoDBStore, verify_repo_installation_binding
+    from core.errors import AuthorizationError
     from core.github_client import GitHubRESTClient, mint_installation_token
     from core.secrets import get_secret_string
 
@@ -247,6 +248,22 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
     if not settings.github_app_id:
         return {"ok": False, "merged": False, "error": "server_misconfigured"}
 
+    job_model = MergeJob.model_validate(payload["job"])
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    try:
+        verify_repo_installation_binding(store, job_model.repo_id, int(payload["installation_id"]))
+    except AuthorizationError as exc:
+        return {
+            "ok": False,
+            "merged": False,
+            "error": "installation_binding_invalid",
+            "message": str(exc),
+        }
+
     private_key_pem = get_secret_string(
         settings.github_app_key_secret_name,
         region_name=settings.aws_region,
@@ -258,16 +275,11 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
         int(payload["installation_id"]),
         permissions={"contents": "write", "pull_requests": "write"},
     )
-    store = BotoDynamoDBStore(
-        settings.ddb_table_name,
-        region_name=settings.aws_region,
-        endpoint_url=settings.aws_endpoint_url,
-    )
     gh = GitHubRESTClient(token)
     try:
         res = execute_merge(
             repo_full_name=str(payload["repo_full_name"]),
-            job=MergeJob.model_validate(payload["job"]),
+            job=job_model,
             facts=PRFacts.model_validate(payload["facts"]),
             cls=Classification.model_validate(payload["classification"]),
             evidence=[Evidence.model_validate(e) for e in payload["evidence"]],
