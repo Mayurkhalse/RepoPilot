@@ -18,7 +18,7 @@ _INVISIBLE_UNICODE_RE = re.compile(
 )
 _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
-_BASE64_CANDIDATE_RE = re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b")
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
 _URL_ENCODED_BLOB_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){6,}")
 
 
