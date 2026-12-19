@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from core.config import Config
+from core.ddb import DynamoDBStore
 from core.github_client import GitHubWriteClient
 from core.models import Classification, Decision, Evidence, MergeJob, PRFacts, RepoState
 from core.policy import decide_merge, latest_evidence
@@ -35,6 +36,7 @@ def execute_merge(
     state: RepoState,
     gh_write: GitHubWriteClient | None,
     require_explicit_approval: bool = True,
+    store: DynamoDBStore | None = None,
 ) -> MergeExecutionResult:
     """Re-validate all invariants and execute a SHA-bound merge only when authorised."""
     if not state.session_active:
@@ -44,6 +46,22 @@ def execute_merge(
                 allowed=False, rule="session_inactive", reason="holiday session inactive"
             ),
         )
+    if store is not None:
+        veto_marker = store.get_item(
+            f"ITEM#{job.repo_id}#PR#{facts.number}",
+            "VETO#ACTIVE",
+            consistent_read=True,
+        )
+        if veto_marker is not None:
+            vetoed_by = veto_marker.get("vetoed_by", "maintainer")
+            return MergeExecutionResult(
+                merged=False,
+                decision=Decision(
+                    allowed=False,
+                    rule="vetoed",
+                    reason=f"persistent veto active (by {vetoed_by})",
+                ),
+            )
     if job.status == "vetoed":
         return MergeExecutionResult(
             merged=False,

@@ -16,12 +16,14 @@ from core.ddb import (
     ack_key,
     active_session_key,
     activity_key,
+    item_key,
     session_key,
 )
 from core.errors import AuthorizationError
 from core.github_client import GitHubReadClient
 from core.ids import get_correlation_id, new_ulid
 from core.models import EventKind, SessionRecord, utc_now
+from core.pr_state import PRLifecycleState, transition
 from core.s3 import ObjectStore
 
 _WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
@@ -208,14 +210,48 @@ def handle_slash_command(
         )
 
     item_ref = f"{item_type}#{item_number}"
+    now_iso = utc_now().isoformat()
     if command == "veto":
+        # 1. Persist idempotent active veto marker for this PR
+        store.put_item(
+            {
+                "PK": f"ITEM#{repo_id}#PR#{item_number}",
+                "SK": "VETO#ACTIVE",
+                "vetoed_by": sender_login,
+                "vetoed_at": now_iso,
+                "head_sha": head_sha or "",
+            }
+        )
+        # 2. Mark all non-merged MERGEJOB records as vetoed
+        jobs = store.query_prefix(f"ITEM#{repo_id}#PR#{item_number}", "MERGEJOB#")
+        vetoed_count = 0
+        for job_row in jobs:
+            if job_row.get("status") in {"merged", "vetoed"}:
+                continue
+            updated = dict(job_row)
+            updated["status"] = "vetoed"
+            updated["vetoed_by"] = sender_login
+            updated["vetoed_at"] = now_iso
+            updated["reason"] = f"Vetoed by {sender_login}"
+            store.put_item(updated)
+            vetoed_count += 1
+        # 3. Update item state to VETOED if tracked
+        i_pk, i_sk = item_key(repo_id, item_type, item_number)
+        existing_item = store.get_item(i_pk, i_sk)
+        if existing_item:
+            existing_item["state"] = PRLifecycleState.VETOED.value
+            existing_item["vetoed_by"] = sender_login
+            existing_item["vetoed_at"] = now_iso
+            existing_item["updated_at"] = now_iso
+            store.put_item(existing_item)
         _record_event(
             store,
             active_session_id,
             EventKind.VETOED,
             actor=sender_login,
             item_ref=item_ref,
-            summary=f"Maintainer vetoed merge for {item_ref}",
+            summary=f"Maintainer vetoed merge for {item_ref} ({vetoed_count} job(s) updated)",
+            decision="vetoed",
         )
         _record_event(
             store,
@@ -261,18 +297,41 @@ def handle_slash_command(
         )
 
     if command == "release":
+        i_pk, i_sk = item_key(repo_id, item_type, item_number)
+        existing_item = store.get_item(i_pk, i_sk)
+        if (
+            existing_item is None
+            or existing_item.get("state") != PRLifecycleState.QUARANTINED.value
+        ):
+            return CommandResult(
+                handled=True,
+                command=command,
+                message=f"Item {item_ref} is not currently quarantined; no state change made.",
+                session_id=active_session_id,
+            )
+        next_state = transition(PRLifecycleState.QUARANTINED, PRLifecycleState.CLASSIFIED)
+        existing_item["state"] = next_state.value
+        existing_item["verdict"] = "suspicious"  # Must be re-evaluated before any privileged action
+        existing_item["requires_rescreen"] = True
+        existing_item["released_by"] = sender_login
+        existing_item["released_at"] = now_iso
+        existing_item["updated_at"] = now_iso
+        existing_item["GSI1PK"] = f"REPO#{repo_id}#STATE#{next_state.value}"
+        existing_item["GSI1SK"] = now_iso
+        store.put_item(existing_item)
         _record_event(
             store,
             active_session_id,
             EventKind.FEEDBACK_QUARANTINE_RELEASED,
             actor=sender_login,
             item_ref=item_ref,
-            summary=f"Maintainer released {item_ref} from quarantine",
+            summary=f"Maintainer released {item_ref} from quarantine for re-evaluation",
+            decision="released_for_rescreen",
         )
         return CommandResult(
             handled=True,
             command=command,
-            message=f"Released {item_ref} from quarantine.",
+            message=f"Released {item_ref} from quarantine for re-evaluation.",
             session_id=active_session_id,
         )
 
