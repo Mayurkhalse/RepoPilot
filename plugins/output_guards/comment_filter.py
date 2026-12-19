@@ -97,4 +97,41 @@ class CommentFilterGuard:
                 reason="approval or merge-promise language requires an allowed policy decision",
             )
 
+        # Structured grounded-citation enforcement for agent issue replies (README §5.8)
+        if proposal.source == "draft_reply" and ctx.item_type == "issue":
+            body_stripped = body.strip()
+            expected_fallback = ctx.fallback_reply.strip()
+            is_fallback = (
+                bool(expected_fallback) and body_stripped == expected_fallback
+            ) or body_stripped.startswith("A maintainer will look at this after ")
+            if not is_fallback:
+                raw_cited = proposal.payload.get("cited_paths")
+                if not isinstance(raw_cited, list) or not raw_cited:
+                    return Decision(
+                        allowed=False,
+                        rule="comment_filter.missing_citation",
+                        reason="grounded issue reply requires non-empty cited_paths",
+                    )
+                if not all(isinstance(p, str) and p.strip() for p in raw_cited):
+                    return Decision(
+                        allowed=False,
+                        rule="comment_filter.malformed_citation",
+                        reason="cited_paths must contain only non-empty strings",
+                    )
+                if not ctx.has_cited_source:
+                    return Decision(
+                        allowed=False,
+                        rule="comment_filter.missing_evidence",
+                        reason="no retrieved knowledge source present in context",
+                    )
+                if ctx.retrieved_paths:
+                    allowed_paths = {p.strip() for p in ctx.retrieved_paths if p.strip()}
+                    fabricated = [p.strip() for p in raw_cited if p.strip() not in allowed_paths]
+                    if fabricated:
+                        return Decision(
+                            allowed=False,
+                            rule="comment_filter.fabricated_citation",
+                            reason=f"cited path(s) not in retrieved context: {fabricated}",
+                        )
+
         return Decision(allowed=True, rule="comment_filter.ok", reason="comment passed all filters")

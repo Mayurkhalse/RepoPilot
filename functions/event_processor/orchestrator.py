@@ -41,7 +41,7 @@ from core.policy import decide_merge
 from core.pr_state import PRLifecycleState, on_new_push
 from core.s3 import ObjectStore
 from functions.action_executor.handler import execute_proposal
-from functions.agent_runner.handler import run_agent
+from functions.agent_runner.handler import run_agent, run_agent_with_context
 from functions.event_processor.handler import (
     extract_untrusted_fields,
     get_active_incident_level,
@@ -493,17 +493,23 @@ def process_event_envelope(
                 "reply_allowed": deps.config.agent.reply_to_issues,
                 "duplicate_threshold": deps.config.agent.duplicate_threshold,
             }
-            proposals = run_agent(
+            proposals, retrieved_paths = run_agent_with_context(
                 state,
                 verdict=verdict.verdict,
                 incident_level=incident_level,
                 deps=deps.agent_deps,
+            )
+            fallback_text = deps.config.agent.fallback_reply.format(
+                back_on=deps.config.holiday_mode.back_on
             )
             ctx = ItemContext(
                 repo_id=ev.repo.repo_id,
                 item_type="issue",
                 number=ev.item.number,
                 verdict=verdict.verdict,
+                has_cited_source=bool(retrieved_paths),
+                retrieved_paths=retrieved_paths,
+                fallback_reply=fallback_text,
                 back_on=deps.config.holiday_mode.back_on,
             )
             executed = _execute_proposals_idempotently(

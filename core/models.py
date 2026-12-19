@@ -268,6 +268,8 @@ class ItemContext(BaseModel):
     has_policy_decision: bool = False
     policy_allowed: bool = False
     has_cited_source: bool = False
+    retrieved_paths: list[str] = Field(default_factory=list)
+    fallback_reply: str = ""
     head_sha: str | None = None
     evidence: list[Evidence] = Field(default_factory=list)
     back_on: str = ""
