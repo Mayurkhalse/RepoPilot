@@ -7,6 +7,7 @@ after output guardrails, rate limits, and audit logging.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from core.config import Config
 from core.ddb import DynamoDBStore
@@ -182,3 +183,90 @@ def execute_proposal(
         rule="unsupported_action",
         reason=f"action_executor does not execute '{proposal.kind}'",
     )
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entry point to validate, rate-limit, and execute an ActionProposal."""
+    from core.config import Config, HolidayModeConfig, RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+    from core.errors import ExternalServiceError
+    from core.github_client import GitHubRESTClient, mint_installation_token
+    from core.ids import reset_correlation_id, set_correlation_id
+    from core.logging import get_logger, log_event
+    from core.secrets import get_secret_string
+    from functions.event_processor.handler import get_active_incident_level
+    from plugins.output_guards.action_validator import ActionValidatorGuard
+    from plugins.output_guards.comment_filter import CommentFilterGuard
+
+    logger = get_logger(__name__)
+    correlation_id = str(event.get("correlation_id") or "")
+    token_ctx = set_correlation_id(correlation_id)
+    try:
+        try:
+            proposal = ActionProposal.model_validate(event["proposal"])
+            ctx = ItemContext.model_validate(event["ctx"])
+            repo_full_name = str(event["repo_full_name"])
+            session_id = str(event["session_id"])
+            installation_id = int(event["installation_id"])
+            raw_cfg = event.get("config")
+            config = (
+                Config.model_validate(raw_cfg)
+                if isinstance(raw_cfg, dict)
+                else Config(holiday_mode=HolidayModeConfig(back_on=ctx.back_on or "TBD"))
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_event(logger, 30, "Malformed action_executor event", error=str(exc))
+            return {"ok": False, "error": "invalid_event"}
+
+        settings = RuntimeSettings()
+        if not settings.github_app_id:
+            log_event(logger, 40, "Missing REPOPILOT_GITHUB_APP_ID configuration")
+            return {"ok": False, "error": "server_misconfigured"}
+
+        try:
+            private_key_pem = get_secret_string(
+                settings.github_app_key_secret_name,
+                region_name=settings.aws_region,
+                endpoint_url=settings.aws_endpoint_url,
+            )
+            install_token = mint_installation_token(
+                settings.github_app_id,
+                private_key_pem,
+                installation_id,
+                permissions={"issues": "write", "pull_requests": "write"},
+            )
+        except ExternalServiceError as exc:
+            log_event(logger, 40, "Failed to obtain GitHub write token", error=str(exc))
+            raise
+
+        store = BotoDynamoDBStore(
+            settings.ddb_table_name,
+            region_name=settings.aws_region,
+            endpoint_url=settings.aws_endpoint_url,
+        )
+        incident_level = get_active_incident_level(store, ctx.repo_id)
+        out_guards: list[OutputGuard] = [
+            CommentFilterGuard(
+                link_allowlist=config.guardrails.output.link_allowlist,
+                max_chars=config.guardrails.output.max_comment_chars,
+            ),
+            ActionValidatorGuard(),
+        ]
+        gh = GitHubRESTClient(install_token)
+        try:
+            result = execute_proposal(
+                proposal,
+                repo_full_name=repo_full_name,
+                session_id=session_id,
+                ctx=ctx,
+                config=config,
+                output_guards=out_guards,
+                store=store,
+                gh_write=gh,
+                incident_level=incident_level,
+            )
+            return result.model_dump(mode="json")
+        finally:
+            gh.close()
+    finally:
+        reset_correlation_id(token_ctx)

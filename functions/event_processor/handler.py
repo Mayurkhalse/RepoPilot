@@ -236,3 +236,86 @@ def get_active_session_id(store: DynamoDBStore, repo_id: str) -> str | None:
     pk, sk = active_session_key(repo_id)
     rec = store.get_item(pk, sk, consistent_read=True)
     return str(rec["session_id"]) if rec else None
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entry point for SQS FIFO event batches with partial batch failures."""
+    import json
+
+    from core.config import RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+    from core.ids import reset_correlation_id, set_correlation_id
+    from core.logging import get_logger, log_event
+
+    logger = get_logger(__name__)
+    settings = RuntimeSettings()
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+
+    records = event.get("Records")
+    if not isinstance(records, list):
+        log_event(logger, 30, "Malformed SQS event payload: missing Records list")
+        return {"batchItemFailures": []}
+
+    failures: list[dict[str, str]] = []
+    for record in records:
+        message_id = str(record.get("messageId") or "")
+        try:
+            body_raw = record.get("body")
+            if not isinstance(body_raw, str):
+                raise ValueError("SQS record body must be a JSON string")
+            envelope = json.loads(body_raw)
+            if not isinstance(envelope, dict):
+                raise ValueError("SQS record body must decode to a JSON object")
+            delivery_id = str(envelope.get("delivery_id") or message_id)
+            token = set_correlation_id(delivery_id)
+            try:
+                ev = normalise_webhook_event(envelope)
+                incident_level = get_active_incident_level(store, ev.repo.repo_id)
+                if incident_level >= 3:
+                    log_event(
+                        logger,
+                        30,
+                        "Event held in queue at incident level 3 (halt)",
+                        repo_id=ev.repo.repo_id,
+                    )
+                    if message_id:
+                        failures.append({"itemIdentifier": message_id})
+                    continue
+
+                session_id = get_active_session_id(store, ev.repo.repo_id)
+                if session_id and ev.item is not None:
+                    upsert_item_state(store, ev, state="RECEIVED")
+                    log_activity(
+                        store,
+                        session_id,
+                        EventKind.ITEM_OPENED,
+                        item_ref=ev.item.target,
+                        actor=ev.sender_login or "github",
+                        summary=f"Received {ev.event_name}:{ev.action} for {ev.item.target}",
+                    )
+                else:
+                    log_event(
+                        logger,
+                        20,
+                        "Processed non-item or inactive-session event",
+                        repo_id=ev.repo.repo_id,
+                        event_name=ev.event_name,
+                    )
+            finally:
+                reset_correlation_id(token)
+        except Exception as exc:  # noqa: BLE001 - report per-record partial batch failure
+            log_event(
+                logger,
+                40,
+                "Failed to process SQS record",
+                message_id=message_id,
+                error=str(exc),
+            )
+            if message_id:
+                failures.append({"itemIdentifier": message_id})
+
+    return {"batchItemFailures": failures}

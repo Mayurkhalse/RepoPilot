@@ -116,3 +116,73 @@ def generate_and_archive_digest(
     s3_key = f"digests/{repo_id}/{session_id}.md"
     object_store.put_text(s3_key, markdown, content_type="text/markdown")
     return DigestResult(markdown=markdown, s3_key=s3_key, event_count=len(events))
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entry point for scheduled or on-demand welcome-back digest generation."""
+    from datetime import UTC, datetime
+
+    from core.config import RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+    from core.ids import reset_correlation_id, set_correlation_id
+    from core.logging import get_logger, log_event
+    from core.s3 import BotoS3Store
+
+    logger = get_logger(__name__)
+    detail = event.get("detail") if isinstance(event.get("detail"), dict) else event
+    if not isinstance(detail, dict):
+        log_event(logger, 30, "Malformed digest event payload")
+        return {"ok": False, "error": "invalid_event"}
+
+    repo_id = str(detail.get("repo_id") or "")
+    repo_full_name = str(detail.get("repo_full_name") or "")
+    session_id = str(detail.get("session_id") or "")
+    date_label = str(detail.get("date_label") or datetime.now(UTC).date().isoformat())
+
+    if not repo_id or not repo_full_name or not session_id:
+        log_event(
+            logger,
+            30,
+            "Digest event missing required identifiers",
+            repo_id=repo_id,
+            session_id=session_id,
+        )
+        return {"ok": False, "error": "missing_required_fields"}
+
+    token_ctx = set_correlation_id(str(detail.get("correlation_id") or session_id))
+    try:
+        settings = RuntimeSettings()
+        store = BotoDynamoDBStore(
+            settings.ddb_table_name,
+            region_name=settings.aws_region,
+            endpoint_url=settings.aws_endpoint_url,
+        )
+        object_store = BotoS3Store(
+            settings.s3_bucket_name,
+            region_name=settings.aws_region,
+            endpoint_url=settings.aws_endpoint_url,
+        )
+        result = generate_and_archive_digest(
+            repo_full_name=repo_full_name,
+            repo_id=repo_id,
+            session_id=session_id,
+            date_label=date_label,
+            store=store,
+            object_store=object_store,
+        )
+        log_event(
+            logger,
+            20,
+            "Digest generated and archived to S3",
+            repo_id=repo_id,
+            session_id=session_id,
+            s3_key=result.s3_key,
+            event_count=result.event_count,
+        )
+        return {
+            "ok": True,
+            "s3_key": result.s3_key,
+            "event_count": result.event_count,
+        }
+    finally:
+        reset_correlation_id(token_ctx)

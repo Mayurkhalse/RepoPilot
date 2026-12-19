@@ -286,3 +286,37 @@ def handle_webhook(
         return _response(202, {"status": "accepted", "message_id": message_id})
     finally:
         reset_correlation_id(token)
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entry point for API Gateway HTTP API POST /webhooks/github."""
+    from core.config import RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+    from core.secrets import get_secret_string
+
+    settings = RuntimeSettings()
+    if not settings.sqs_queue_url:
+        log_event(_logger, 40, "Missing REPOPILOT_SQS_QUEUE_URL configuration")
+        return _response(500, {"error": "server_misconfigured"})
+
+    try:
+        webhook_secret = get_secret_string(
+            settings.github_webhook_secret_name,
+            region_name=settings.aws_region,
+            endpoint_url=settings.aws_endpoint_url,
+        )
+    except ExternalServiceError as exc:
+        log_event(_logger, 40, "Failed to load webhook secret", error=str(exc))
+        return _response(500, {"error": "secret_unavailable"})
+
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    queue = BotoSQSFifoQueue(
+        settings.sqs_queue_url,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    return handle_webhook(event, webhook_secret=webhook_secret, store=store, queue=queue)
