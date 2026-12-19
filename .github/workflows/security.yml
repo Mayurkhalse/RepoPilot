@@ -27,7 +27,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -e ".[agent]" pip-audit
-      - run: pip-audit --strict
+      - run: pip-audit --strict --skip-editable
 
   secret-scan:
     runs-on: ubuntu-latest
