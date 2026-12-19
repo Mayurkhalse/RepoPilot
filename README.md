@@ -147,6 +147,15 @@ repopilot/
 ├── holiday-mode.example.yml
 ├── Makefile
 ├── pyproject.toml                   # workspace: core + plugins + functions
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                   # lint, tests, guardrail corpus, SAM validate, image scan
+│   │   ├── deploy.yml               # staging → production deploy via OIDC
+│   │   ├── security.yml             # scheduled CodeQL + dependency audits
+│   │   └── release.yml              # tagged releases
+│   ├── dependabot.yml
+│   ├── CODEOWNERS                   # protects policy, guards, infra and workflows
+│   └── pull_request_template.md
 │
 ├── infra/
 │   ├── template.yaml                # SAM: all resources
@@ -1246,6 +1255,187 @@ make push-sandbox     # builds sandbox/ and pushes to ECR
 # 6. Deploy the dashboard UI through Amplify
 # 7. Install the App on the demo repo; add holiday-mode.yml
 ```
+
+### 18.1 CI/CD for this repository **[STRETCH]**
+
+The project's own pipeline uses GitHub Actions. It is separate from the sandbox CI that RepoPilot runs on contributor PRs (§11). Every check below is also runnable locally through `make ci`.
+
+#### Workflows
+
+| Workflow | Trigger | Purpose |
+|---|---|---|
+| `ci.yml` | Pull request, push to `main` | Quality and safety gate for every change |
+| `deploy.yml` | Push to `main` (after CI passes), manual dispatch | Deploy to staging, then production after approval |
+| `security.yml` | Weekly schedule, manual | CodeQL and dependency audits |
+| `release.yml` | Version tag `v*` | Build artifacts, changelog and GitHub release |
+
+#### `ci.yml` jobs
+
+| Job | What it runs | Fails the build when |
+|---|---|---|
+| `lint-python` | `ruff check`, `ruff format --check`, `mypy core agent plugins functions` | Lint or type errors |
+| `lint-node` | `eslint`, `tsc --noEmit` in `dashboard/api` and `dashboard/ui` | Lint or type errors |
+| `test-python` | `pytest tests/unit` with coverage; Hypothesis property tests for `core/policy.py` | Any failure, or coverage drops below the threshold on `core/policy.py` and `plugins/guards` |
+| `test-node` | `jest` for the API; React Testing Library for the UI | Any failure |
+| `guardrail-corpus` | Runs every input guard against `tests/fixtures/injection_samples/` and prints precision/recall | A known attack sample is missed, or recall or precision falls below the configured floor |
+| `config-schema` | Validates `holiday-mode.example.yml` against `holiday-mode.schema.json` and checks the config validation rules (§7) | Example config invalid |
+| `sam-validate` | `sam validate --lint -t infra/template.yaml`; validates the Step Functions definition | Template errors |
+| `integration` | `pytest tests/integration` against a LocalStack service container | Any failure |
+| `sandbox-image` | `docker build sandbox/` (no push) and a vulnerability scan | Build fails, or high/critical findings |
+| `secrets-scan` | Secret scanning (gitleaks) on the diff | Any secret found |
+| `dependency-audit` | `pip-audit`, `npm audit --omit=dev` | High/critical advisories in runtime dependencies |
+
+All jobs run in parallel except `integration`, which starts once the unit jobs pass. Python 3.12 and Node 20 are pinned in the workflow, and dependencies are installed from lock files.
+
+```yaml
+# .github/workflows/ci.yml (abridged)
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read            # default: read-only token
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<pin-to-commit-sha>
+      - uses: actions/setup-python@<pin-to-commit-sha>
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev]"
+      - run: pytest tests/unit --cov=core --cov=plugins --cov-fail-under=80
+
+  guardrail-corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<pin-to-commit-sha>
+      - uses: actions/setup-python@<pin-to-commit-sha>
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev,guards]"
+      - run: python tests/guardrail_report.py --fail-under-recall 0.90
+
+  integration:
+    needs: [test-python]
+    runs-on: ubuntu-latest
+    services:
+      localstack:
+        image: localstack/localstack:<pinned-version>
+        ports: ["4566:4566"]
+    steps:
+      - uses: actions/checkout@<pin-to-commit-sha>
+      - uses: actions/setup-python@<pin-to-commit-sha>
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev]"
+      - run: pytest tests/integration
+        env:
+          AWS_ENDPOINT_URL: http://localhost:4566
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: us-east-1
+```
+
+#### Deploy flow (`deploy.yml`)
+
+1. Triggered only from `main`, after `ci.yml` succeeds.
+2. **Authenticate with AWS through GitHub OIDC.** No long-lived AWS keys are stored in GitHub.
+3. `sam build`, then `sam deploy --no-confirm-changeset --no-fail-on-empty-changeset` to the **staging** stack. CloudFormation rolls back automatically on a failed update.
+4. Build the sandbox image, tag it with the commit SHA, and push it to ECR.
+5. Deploy the dashboard UI (trigger the Amplify build for the branch).
+6. **Smoke test on staging:** post a signed test webhook (expect 202), check that a test event reaches DynamoDB, and check the dashboard health route.
+7. **Production** job uses a GitHub Environment with **required reviewer approval**, then repeats steps 3 to 6 against the production stack.
+8. On a failed smoke test, the workflow stops and keeps the previous version; rolling back means redeploying the previous commit's artifacts.
+
+```yaml
+# .github/workflows/deploy.yml (abridged)
+name: deploy
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write           # needed for OIDC
+  contents: read
+
+jobs:
+  staging:
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@<pin-to-commit-sha>
+      - uses: aws-actions/configure-aws-credentials@<pin-to-commit-sha>
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/repopilot-github-deploy
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/setup-sam@<pin-to-commit-sha>
+      - run: sam build -t infra/template.yaml
+      - run: sam deploy --stack-name repopilot-staging --no-confirm-changeset --no-fail-on-empty-changeset --capabilities CAPABILITY_IAM --resolve-s3
+      - run: make push-sandbox TAG=${{ github.sha }}
+      - run: make smoke-test STAGE=staging
+
+  production:
+    needs: staging
+    runs-on: ubuntu-latest
+    environment: production        # requires reviewer approval
+    steps:
+      # same steps, with --stack-name repopilot-production
+      - run: echo "repeat the staging steps against production"
+```
+
+#### AWS OIDC role (one-time setup)
+
+Create an IAM OIDC identity provider for `token.actions.githubusercontent.com` and a deploy role whose trust policy is limited to this repository and these environments:
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": { "Federated": "arn:aws:iam::<account-id>:oidc-provider/token.actions.githubusercontent.com" },
+  "Action": "sts:AssumeRoleWithWebIdentity",
+  "Condition": {
+    "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+    "StringLike": { "token.actions.githubusercontent.com:sub": [
+      "repo:<owner>/<repo>:environment:staging",
+      "repo:<owner>/<repo>:environment:production"
+    ] }
+  }
+}
+```
+
+Attach a permissions policy scoped to the stack's resources (CloudFormation, Lambda, API Gateway, DynamoDB, SQS, S3, Step Functions, ECS, ECR, EventBridge, IAM role creation for the stack's own roles, Secrets Manager read of names only). Use separate roles for staging and production.
+
+#### Repository settings
+
+| Setting | Value |
+|---|---|
+| Variables (not secrets) | `AWS_ACCOUNT_ID`, `AWS_REGION`, `STACK_NAME_STAGING`, `STACK_NAME_PRODUCTION` |
+| Secrets in GitHub | None for AWS (OIDC). Optional: coverage-reporting token. |
+| Secrets in AWS Secrets Manager | GitHub App key, webhook secret, OAuth secret, MongoDB URI, JWT key (set out-of-band, never in the workflow) |
+| Branch protection on `main` | Require PR, require the `ci` jobs to pass, require CODEOWNERS review for protected paths, no direct pushes |
+| Environments | `staging` (no approval), `production` (required reviewer) |
+
+**`CODEOWNERS`** requires maintainer review for: `core/policy.py`, `plugins/guards/**`, `plugins/output_guards/**`, `infra/**`, `.github/workflows/**`, `sandbox/**`.
+
+#### Workflow security rules
+
+- Pin every third-party action to a full commit SHA, and let Dependabot propose updates.
+- Default `permissions: contents: read`; grant `id-token: write` only in `deploy.yml`.
+- **Never use `pull_request_target` to check out and run PR code.** Fork PRs run `ci.yml` without secrets.
+- Deploys run only from `main`, and production only after environment approval.
+- Dependabot covers pip, npm, GitHub Actions and Docker base images.
+
+#### Dogfooding
+
+Install RepoPilot on this repository in **comment-only mode** (`merge_policy.enabled: false`) so it triages issues and summarises PRs for the project itself. This is a good live test of the agent, and it keeps the project's `.github/workflows/**` under the hard floor (never auto-merged). Do not enable auto-merge on this repo until the system has a long track record.
 
 ---
 
