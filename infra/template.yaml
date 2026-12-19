@@ -31,6 +31,8 @@ Parameters:
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasBedrockModelId: !Not [!Equals [!Ref BedrockModelId, ""]]
+  HasBedrockGuardrailId: !Not [!Equals [!Ref BedrockGuardrailId, ""]]
 
 Globals:
   Function:
@@ -230,8 +232,14 @@ Resources:
               - bedrock:Converse
               - bedrock:ApplyGuardrail
             Resource:
-              - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
-              - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+              - !If
+                - HasBedrockModelId
+                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
+              - !If
+                - HasBedrockGuardrailId
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${BedrockGuardrailId}"
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
 
   ActionExecutorFn:
     Type: AWS::Serverless::Function
@@ -282,10 +290,6 @@ Resources:
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref RepoPilotTable
-        - LambdaInvokePolicy:
-            FunctionName: !Ref MergeExecutorFn
-        - LambdaInvokePolicy:
-            FunctionName: !Ref DigestFn
 
   DigestFn:
     Type: AWS::Serverless::Function
