@@ -11,7 +11,7 @@ import json
 import re
 import time
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -54,8 +54,72 @@ _PR_FILES_PER_PAGE = 100
 _PR_FILES_MAX_PAGES = 30  # GitHub hard cap: 3,000 files per PR
 
 
-def _parse_next_link(link_header: str | None) -> str | None:
-    """Extract the `rel="next"` URL from a GitHub Link header, rejecting malformed values."""
+def _validate_next_url(
+    next_url: str,
+    *,
+    base_url: str,
+    expected_path: str,
+) -> str:
+    """Strictly validate a pagination URL against the trusted API base URL and path."""
+    base = urlparse(base_url)
+    parsed = urlparse(next_url)
+
+    # Require HTTPS (never downgrade scheme)
+    if parsed.scheme.lower() != "https" or base.scheme.lower() != "https":
+        raise ExternalServiceError(f"Insecure pagination URL scheme rejected: {next_url}")
+
+    # Reject userinfo (e.g. https://api.github.com@evil.example/) and fragments
+    if parsed.username is not None or parsed.password is not None:
+        raise ExternalServiceError("Pagination URL must not contain userinfo")
+    if parsed.fragment:
+        raise ExternalServiceError("Pagination URL must not contain a fragment")
+
+    # Require exact hostname match (prevents suffix tricks like api.github.com.evil.example)
+    parsed_host = (parsed.hostname or "").lower()
+    base_host = (base.hostname or "").lower()
+    if not parsed_host or parsed_host != base_host:
+        raise ExternalServiceError(
+            f"Untrusted pagination hostname '{parsed_host}' (expected '{base_host}')"
+        )
+
+    # Require exact port match (default 443 for https)
+    parsed_port = parsed.port if parsed.port is not None else 443
+    base_port = base.port if base.port is not None else 443
+    if parsed_port != base_port:
+        raise ExternalServiceError(
+            f"Untrusted pagination port '{parsed_port}' (expected '{base_port}')"
+        )
+
+    # Require exact repository & endpoint path boundary
+    base_prefix = base.path.rstrip("/")
+    allowed_path = f"{base_prefix}{expected_path}"
+    if parsed.path != allowed_path:
+        raise ExternalServiceError(
+            f"Unexpected pagination path '{parsed.path}' (expected '{allowed_path}')"
+        )
+
+    return next_url
+
+
+def _canonical_pagination_key(url: str, params: dict[str, Any] | None = None) -> str:
+    """Build a canonical key insensitive to query parameter ordering."""
+    parsed = urlparse(url)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    if params:
+        pairs.extend((str(k), str(v)) for k, v in params.items())
+    canonical_query = urlencode(sorted(pairs))
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    host = (parsed.hostname or "").lower()
+    return f"{parsed.scheme.lower()}://{host}:{port}{parsed.path}?{canonical_query}"
+
+
+def _parse_next_link(
+    link_header: str | None,
+    *,
+    base_url: str = "https://api.github.com",
+    expected_path: str = "",
+) -> str | None:
+    """Extract and strictly validate the `rel="next"` URL from a GitHub Link header."""
     if not link_header or not link_header.strip():
         return None
     if 'rel="next"' not in link_header.lower():
@@ -64,8 +128,10 @@ def _parse_next_link(link_header: str | None) -> str | None:
     if not match:
         raise ExternalServiceError("Malformed GitHub Link header for rel='next'")
     next_url = match.group(1).strip()
+    if expected_path:
+        return _validate_next_url(next_url, base_url=base_url, expected_path=expected_path)
     parsed = urlparse(next_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ExternalServiceError(f"Invalid pagination URL in Link header: {next_url}")
     return next_url
 
@@ -101,10 +167,12 @@ class GitHubRESTClient:
         timeout_seconds: float = 15.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        self._base_url = base_url.rstrip("/")
         self._client = httpx.Client(
-            base_url=base_url,
+            base_url=self._base_url,
             timeout=timeout_seconds,
             transport=transport,
+            follow_redirects=False,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
@@ -116,8 +184,15 @@ class GitHubRESTClient:
     def _request_response(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         try:
             resp = self._client.request(method, path, **kwargs)
+            if 300 <= resp.status_code < 400:
+                raise ExternalServiceError(
+                    f"Unexpected redirect (HTTP {resp.status_code}) on {method} {path}; "
+                    "refusing to forward credentials"
+                )
             if resp.status_code in {403, 429} and (
-                resp.status_code == 429 or resp.headers.get("x-ratelimit-remaining") == "0"
+                resp.status_code == 429
+                or resp.headers.get("x-ratelimit-remaining") == "0"
+                or "retry-after" in {k.lower() for k in resp.headers}
             ):
                 raise ExternalServiceError(
                     f"GitHub API rate limit hit on {method} {path} (HTTP {resp.status_code})"
@@ -149,15 +224,19 @@ class GitHubRESTClient:
         """Fetch every PR file across all GitHub API pages (fail closed on errors/caps)."""
         bounded_per_page = max(1, min(100, int(per_page)))
         bounded_max_pages = max(1, int(max_pages))
+        expected_path = f"/repos/{full_name}/pulls/{number}/files"
         files: list[FileChange] = []
         seen_urls: set[str] = set()
-        next_url: str | None = f"/repos/{full_name}/pulls/{number}/files"
+        next_url: str | None = expected_path
         params: dict[str, Any] | None = {"per_page": bounded_per_page, "page": 1}
 
         for page_num in range(1, bounded_max_pages + 1):
             if next_url is None:
                 break
-            req_key = f"{next_url}|{params}" if params else next_url
+            req_key = _canonical_pagination_key(
+                next_url if next_url.startswith("http") else f"{self._base_url}{next_url}",
+                params,
+            )
             if req_key in seen_urls:
                 raise ExternalServiceError("Pagination loop detected while fetching PR files")
             seen_urls.add(req_key)
@@ -182,12 +261,16 @@ class GitHubRESTClient:
                 )
 
             link_header = resp.headers.get("Link") or resp.headers.get("link")
-            parsed_next = _parse_next_link(link_header)
+            parsed_next = _parse_next_link(
+                link_header,
+                base_url=self._base_url,
+                expected_path=expected_path,
+            )
             if parsed_next:
                 next_url = parsed_next
                 params = None
             elif len(data) == bounded_per_page:
-                next_url = f"/repos/{full_name}/pulls/{number}/files"
+                next_url = expected_path
                 params = {"per_page": bounded_per_page, "page": page_num + 1}
             else:
                 next_url = None
