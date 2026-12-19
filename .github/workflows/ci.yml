@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
@@ -32,8 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
@@ -48,55 +48,93 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: pip install -e ".[dev,agent,numpy]"
-      - run: |
-          pytest tests/unit tests/security tests/integration \
-            -m "not live and not aws" \
-            --cov=core --cov=agent --cov=plugins --cov=functions \
-            --cov-report=term-missing --cov-report=xml \
-            --cov-fail-under=75
-      - uses: actions/upload-artifact@v4
+      - run: pytest tests/unit -m "not live and not aws" --cov --cov-report= -v
+        env:
+          COVERAGE_FILE: .coverage.unit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.python-version == '3.12'
         with:
-          name: coverage-xml
-          path: coverage.xml
-          retention-days: 14
+          name: coverage-unit
+          path: .coverage.unit
+          include-hidden-files: true
+          retention-days: 7
 
   integration-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -e ".[dev,agent,numpy]"
-      - run: pytest tests/integration -m "integration and not live and not aws" -v
+      - run: pytest tests/integration -m "not live and not aws" --cov --cov-report= -v
+        env:
+          COVERAGE_FILE: .coverage.integration
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-integration
+          path: .coverage.integration
+          include-hidden-files: true
+          retention-days: 7
 
   security-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -e ".[dev,agent,numpy]"
-      - run: pytest tests/security -m "security and not live and not aws" -v
+      - run: pytest tests/security -m "not live and not aws" --cov --cov-report= -v
+        env:
+          COVERAGE_FILE: .coverage.security
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-security
+          path: .coverage.security
+          include-hidden-files: true
+          retention-days: 7
+
+  coverage-report:
+    needs: [unit-tests, integration-tests, security-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install "coverage[toml]>=7.10"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - run: coverage combine .coverage.unit .coverage.integration .coverage.security
+      - run: coverage report --show-missing --fail-under=75
+      - run: coverage xml -o coverage.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          retention-days: 14
 
   config-schema:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
@@ -107,14 +145,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: pip
       - run: pip install -e ".[dev]"
       - run: python scripts/validate_infra.py
-      - uses: aws-actions/setup-sam@v2
+      - uses: aws-actions/setup-sam@f84ec7d548307efafe33230528756de3c5841a17 # v2
       - run: sam validate --lint -t infra/template.yaml
 
   ci-gate:
@@ -125,17 +163,30 @@ jobs:
       - unit-tests
       - integration-tests
       - security-tests
+      - coverage-report
       - config-schema
       - infra-validation
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check all required jobs succeeded
+      - name: Require every upstream job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          results='${{ toJSON(needs.*.result) }}'
-          echo "Job results: $results"
-          if echo "$results" | grep -qE 'failure|cancelled'; then
-            echo "One or more required CI jobs failed."
-            exit 1
-          fi
-          echo "All required CI jobs passed."
+          python3 - <<'PY'
+          import json, os, sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          if not needs:
+              print("ERROR: No upstream job results received.", file=sys.stderr)
+              sys.exit(1)
+
+          bad = {name: info.get("result") for name, info in needs.items() if info.get("result") != "success"}
+          for name, info in sorted(needs.items()):
+              print(f"  {name}: {info.get('result')}")
+
+          if bad:
+              print(f"ERROR: Required CI job(s) did not succeed: {bad}", file=sys.stderr)
+              sys.exit(1)
+          print("All required CI jobs succeeded.")
+          PY
