@@ -1,0 +1,279 @@
+"""Holiday session control and slash command handler (README §5.16).
+
+Authorisation is always verified via the GitHub collaborator permission API
+(`write`, `maintain`, or `admin`), never from comment text.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from core.config import Config
+from core.ddb import (
+    DynamoDBStore,
+    ack_key,
+    active_session_key,
+    activity_key,
+    session_key,
+)
+from core.errors import AuthorizationError
+from core.github_client import GitHubReadClient
+from core.ids import get_correlation_id, new_ulid
+from core.models import EventKind, SessionRecord, utc_now
+from core.s3 import ObjectStore
+
+_WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+_HOLIDAY_ON_RE = re.compile(r"^/holiday\s+on(?:\s+until\s+(\d{4}-\d{2}-\d{2}))?\s*$", re.IGNORECASE)
+_HOLIDAY_OFF_RE = re.compile(r"^/holiday\s+off\s*$", re.IGNORECASE)
+_HOLIDAY_STATUS_RE = re.compile(r"^/holiday\s+status\s*$", re.IGNORECASE)
+_VETO_RE = re.compile(r"^/veto\b", re.IGNORECASE)
+_APPROVE_RE = re.compile(r"^/approve\b", re.IGNORECASE)
+_RELEASE_RE = re.compile(r"^/release\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    handled: bool
+    command: str
+    message: str
+    session_id: str | None = None
+
+
+def parse_slash_command(body: str) -> tuple[str, str | None] | None:
+    """Parse supported maintainer slash commands from a comment body."""
+    first_line = (body or "").strip().splitlines()[0].strip() if (body or "").strip() else ""
+    if not first_line:
+        return None
+    if match := _HOLIDAY_ON_RE.match(first_line):
+        return ("holiday_on", match.group(1))
+    if _HOLIDAY_OFF_RE.match(first_line):
+        return ("holiday_off", None)
+    if _HOLIDAY_STATUS_RE.match(first_line):
+        return ("holiday_status", None)
+    if _VETO_RE.match(first_line):
+        return ("veto", None)
+    if _APPROVE_RE.match(first_line):
+        return ("approve", None)
+    if _RELEASE_RE.match(first_line):
+        return ("release", None)
+    return None
+
+
+def _record_event(
+    store: DynamoDBStore,
+    session_id: str,
+    kind: EventKind,
+    *,
+    actor: str,
+    summary: str,
+    item_ref: str = "",
+    decision: str = "",
+    reason: str = "",
+) -> None:
+    event_id = new_ulid()
+    pk, sk = activity_key(session_id, event_id)
+    store.put_item(
+        {
+            "PK": pk,
+            "SK": sk,
+            "event_id": event_id,
+            "session_id": session_id,
+            "kind": kind.value,
+            "item_ref": item_ref,
+            "actor": actor,
+            "summary": summary,
+            "decision": decision,
+            "reason": reason,
+            "correlation_id": get_correlation_id(),
+            "created_at": utc_now().isoformat(),
+        }
+    )
+
+
+def handle_slash_command(
+    *,
+    repo_id: str,
+    repo_full_name: str,
+    sender_login: str,
+    comment_body: str,
+    item_number: int,
+    item_type: str,
+    head_sha: str | None,
+    config: Config,
+    store: DynamoDBStore,
+    object_store: ObjectStore,
+    gh_read: GitHubReadClient,
+) -> CommandResult:
+    """Authorise and execute a RepoPilot slash command."""
+    parsed = parse_slash_command(comment_body)
+    if parsed is None:
+        return CommandResult(handled=False, command="", message="No slash command detected")
+
+    command, arg = parsed
+
+    # Fail-closed permission check through GitHub API
+    try:
+        perm = gh_read.get_user_permission(repo_full_name, sender_login).lower()
+    except Exception as exc:  # noqa: BLE001
+        raise AuthorizationError(f"Unable to verify permission for {sender_login}: {exc}") from exc
+    if perm not in _WRITE_PERMISSIONS:
+        raise AuthorizationError(
+            f"User '{sender_login}' lacks write permission ({perm}) to run /{command}"
+        )
+
+    active_pk, active_sk = active_session_key(repo_id)
+    active = store.get_item(active_pk, active_sk, consistent_read=True)
+    active_session_id = str(active["session_id"]) if active else None
+
+    if command == "holiday_on":
+        back_on = arg or config.holiday_mode.back_on
+        session_id = new_ulid()
+        config_s3_key = f"config-snapshots/{repo_id}/{session_id}.json"
+        object_store.put_text(
+            config_s3_key,
+            config.model_dump_json(indent=2),
+            content_type="application/json",
+        )
+        sess = SessionRecord(
+            session_id=session_id,
+            repo_id=repo_id,
+            status="active",
+            started_by=sender_login,
+            back_on=back_on,
+            config_s3_key=config_s3_key,
+        )
+        s_pk, s_sk = session_key(repo_id, session_id)
+        store.put_item({"PK": s_pk, "SK": s_sk, **sess.model_dump(mode="json")})
+        store.put_item({"PK": active_pk, "SK": active_sk, "session_id": session_id})
+        _record_event(
+            store,
+            session_id,
+            EventKind.SESSION_STARTED,
+            actor=sender_login,
+            summary=f"Holiday mode started until {back_on}",
+        )
+        return CommandResult(
+            handled=True,
+            command=command,
+            message=f"Holiday mode started until {back_on}.",
+            session_id=session_id,
+        )
+
+    if command == "holiday_off":
+        if not active_session_id:
+            return CommandResult(
+                handled=True, command=command, message="No active holiday session."
+            )
+        s_pk, s_sk = session_key(repo_id, active_session_id)
+        existing = store.get_item(s_pk, s_sk) or {}
+        existing["status"] = "ended"
+        existing["ended_at"] = utc_now().isoformat()
+        store.put_item({"PK": s_pk, "SK": s_sk, **existing})
+        store.delete_item(active_pk, active_sk)
+        _record_event(
+            store,
+            active_session_id,
+            EventKind.SESSION_ENDED,
+            actor=sender_login,
+            summary="Holiday mode ended by maintainer",
+        )
+        return CommandResult(
+            handled=True,
+            command=command,
+            message="Holiday mode ended.",
+            session_id=active_session_id,
+        )
+
+    if command == "holiday_status":
+        if not active_session_id:
+            return CommandResult(
+                handled=True, command=command, message="Holiday mode is currently inactive."
+            )
+        s_pk, s_sk = session_key(repo_id, active_session_id)
+        sess_data: dict[str, Any] = store.get_item(s_pk, s_sk) or {}
+        return CommandResult(
+            handled=True,
+            command=command,
+            message=f"Holiday mode is active (back_on={sess_data.get('back_on', 'unknown')}).",
+            session_id=active_session_id,
+        )
+
+    if not active_session_id:
+        return CommandResult(
+            handled=True,
+            command=command,
+            message="No active holiday session for this command.",
+        )
+
+    item_ref = f"{item_type}#{item_number}"
+    if command == "veto":
+        _record_event(
+            store,
+            active_session_id,
+            EventKind.VETOED,
+            actor=sender_login,
+            item_ref=item_ref,
+            summary=f"Maintainer vetoed merge for {item_ref}",
+        )
+        _record_event(
+            store,
+            active_session_id,
+            EventKind.FEEDBACK_MERGE_VETOED,
+            actor=sender_login,
+            item_ref=item_ref,
+            summary=f"Feedback recorded: merge vetoed on {item_ref}",
+        )
+        return CommandResult(
+            handled=True,
+            command=command,
+            message=f"Veto recorded for {item_ref}.",
+            session_id=active_session_id,
+        )
+
+    if command == "approve":
+        if head_sha:
+            a_pk, a_sk = ack_key(repo_id, item_number, sender_login)
+            store.put_item(
+                {
+                    "PK": a_pk,
+                    "SK": a_sk,
+                    "user": sender_login,
+                    "head_sha": head_sha,
+                    "at": utc_now().isoformat(),
+                }
+            )
+        _record_event(
+            store,
+            active_session_id,
+            EventKind.VERIFICATION_FINISHED,
+            actor=sender_login,
+            item_ref=item_ref,
+            summary=f"Maintainer approval recorded for {item_ref}",
+            decision="maintainer_ack",
+        )
+        return CommandResult(
+            handled=True,
+            command=command,
+            message=f"Maintainer approval recorded for {item_ref}.",
+            session_id=active_session_id,
+        )
+
+    if command == "release":
+        _record_event(
+            store,
+            active_session_id,
+            EventKind.FEEDBACK_QUARANTINE_RELEASED,
+            actor=sender_login,
+            item_ref=item_ref,
+            summary=f"Maintainer released {item_ref} from quarantine",
+        )
+        return CommandResult(
+            handled=True,
+            command=command,
+            message=f"Released {item_ref} from quarantine.",
+            session_id=active_session_id,
+        )
+
+    return CommandResult(handled=False, command=command, message="Unsupported command")

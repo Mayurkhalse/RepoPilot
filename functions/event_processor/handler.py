@@ -1,0 +1,238 @@
+"""Event normalisation and pipeline controller Lambda (README §5.2)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from core.ddb import (
+    DynamoDBStore,
+    active_incident_key,
+    active_session_key,
+    activity_key,
+    item_key,
+    verdict_key,
+)
+from core.ids import get_correlation_id, new_ulid
+from core.models import (
+    CombinedGuardVerdict,
+    EventKind,
+    ItemRef,
+    NormalizedWebhookEvent,
+    RepoRef,
+    trust_tier_from_association,
+    utc_now,
+)
+from core.normalise import normalise_text
+
+
+def normalise_webhook_event(envelope: dict[str, Any]) -> NormalizedWebhookEvent:
+    """Convert a queued GitHub webhook envelope into a typed NormalizedWebhookEvent."""
+    delivery_id = str(envelope.get("delivery_id", ""))
+    event_name = str(envelope.get("event_name", ""))
+    payload = envelope.get("payload") or {}
+    action = str(payload.get("action") or "")
+
+    repo_raw = payload.get("repository") or {}
+    inst_raw = payload.get("installation") or {}
+    repo = RepoRef(
+        repo_id=str(repo_raw.get("id", "")),
+        full_name=str(repo_raw.get("full_name", "")),
+        installation_id=int(inst_raw.get("id") or 0),
+        default_branch=str(repo_raw.get("default_branch") or "main"),
+    )
+
+    sender = payload.get("sender") or {}
+    sender_login = str(sender.get("login") or "")
+
+    item: ItemRef | None = None
+    title: str | None = None
+    body: str | None = None
+    comment_body: str | None = None
+    branch_name: str | None = None
+    sender_assoc = "NONE"
+
+    if "pull_request" in payload and isinstance(payload["pull_request"], dict):
+        pr = payload["pull_request"]
+        sender_assoc = str(pr.get("author_association") or "NONE")
+        head = pr.get("head") or {}
+        branch_name = str(head.get("ref") or "")
+        title = str(pr.get("title") or "")
+        body = str(pr.get("body") or "")
+        item = ItemRef(
+            repo_id=repo.repo_id,
+            item_type="pr",
+            number=int(pr.get("number") or 0),
+            head_sha=head.get("sha"),
+            author_login=str((pr.get("user") or {}).get("login") or sender_login),
+            author_association=sender_assoc,
+        )
+    elif "issue" in payload and isinstance(payload["issue"], dict):
+        issue = payload["issue"]
+        item_type = "pr" if "pull_request" in issue else "issue"
+        sender_assoc = str(issue.get("author_association") or "NONE")
+        title = str(issue.get("title") or "")
+        body = str(issue.get("body") or "")
+        item = ItemRef(
+            repo_id=repo.repo_id,
+            item_type=item_type,  # type: ignore[arg-type]
+            number=int(issue.get("number") or 0),
+            author_login=str((issue.get("user") or {}).get("login") or sender_login),
+            author_association=sender_assoc,
+        )
+
+    if "comment" in payload and isinstance(payload["comment"], dict):
+        comment = payload["comment"]
+        comment_body = str(comment.get("body") or "")
+        sender_assoc = str(comment.get("author_association") or sender_assoc)
+
+    commit_messages: list[str] = []
+    for commit in payload.get("commits") or []:
+        if isinstance(commit, dict) and commit.get("message"):
+            commit_messages.append(str(commit["message"]))
+
+    return NormalizedWebhookEvent(
+        delivery_id=delivery_id,
+        event_name=event_name,
+        action=action,
+        repo=repo,
+        item=item,
+        sender_login=sender_login,
+        sender_association=sender_assoc,
+        comment_body=comment_body,
+        title=title,
+        body=body,
+        branch_name=branch_name,
+        commit_messages=commit_messages,
+    )
+
+
+def get_active_incident_level(store: DynamoDBStore, repo_id: str) -> int:
+    """Strongly consistent read of the repo's active incident operating level."""
+    pk, sk = active_incident_key(repo_id)
+    rec = store.get_item(pk, sk, consistent_read=True)
+    if not rec:
+        return 0
+    return int(rec.get("level", 0))
+
+
+def log_activity(
+    store: DynamoDBStore,
+    session_id: str,
+    kind: EventKind,
+    *,
+    item_ref: str = "",
+    actor: str = "repopilot",
+    summary: str,
+    decision: str = "",
+    reason: str = "",
+) -> str:
+    event_id = new_ulid()
+    pk, sk = activity_key(session_id, event_id)
+    store.put_item(
+        {
+            "PK": pk,
+            "SK": sk,
+            "event_id": event_id,
+            "session_id": session_id,
+            "kind": kind.value,
+            "item_ref": item_ref,
+            "actor": actor,
+            "summary": summary,
+            "decision": decision,
+            "reason": reason,
+            "correlation_id": get_correlation_id(),
+            "created_at": utc_now().isoformat(),
+        }
+    )
+    return event_id
+
+
+def persist_verdict(
+    store: DynamoDBStore,
+    repo_id: str,
+    item_type: str,
+    number: int,
+    verdict: CombinedGuardVerdict,
+) -> str:
+    verdict_id = new_ulid()
+    pk, sk = verdict_key(repo_id, item_type, number, verdict_id)
+    store.put_item(
+        {
+            "PK": pk,
+            "SK": sk,
+            "verdict_id": verdict_id,
+            "verdict": verdict.verdict,
+            "score": str(verdict.score),
+            "trust_tier": verdict.trust_tier,
+            "fields_screened": verdict.fields_screened,
+            "reasons": verdict.reasons,
+            "layers": [r.model_dump(mode="json") for r in verdict.layer_results],
+            "created_at": verdict.created_at.isoformat(),
+        }
+    )
+    return verdict_id
+
+
+def extract_untrusted_fields(
+    ev: NormalizedWebhookEvent,
+    *,
+    max_field_chars: int = 20000,
+) -> dict[str, Any]:
+    """Normalise every attacker-controlled field present on a webhook event."""
+    fields: dict[str, Any] = {}
+    if ev.title is not None:
+        fields["title"] = normalise_text("title", ev.title, max_chars=max_field_chars)
+    if ev.body is not None:
+        fields["body"] = normalise_text("body", ev.body, max_chars=max_field_chars)
+    if ev.comment_body is not None:
+        fields["comment"] = normalise_text("comment", ev.comment_body, max_chars=max_field_chars)
+    if ev.branch_name is not None:
+        fields["branch_name"] = normalise_text(
+            "branch_name", ev.branch_name, max_chars=min(512, max_field_chars)
+        )
+    if ev.commit_messages:
+        joined = "\n".join(ev.commit_messages)
+        fields["commit_messages"] = normalise_text(
+            "commit_messages", joined, max_chars=max_field_chars
+        )
+    if ev.diff_lines:
+        joined_diff = "\n".join(ev.diff_lines)
+        fields["diff"] = normalise_text("diff", joined_diff, max_chars=max_field_chars)
+    return fields
+
+
+def upsert_item_state(
+    store: DynamoDBStore,
+    ev: NormalizedWebhookEvent,
+    *,
+    state: str,
+    verdict: str = "clean",
+) -> None:
+    """Persist or update the issue/PR state record in DynamoDB."""
+    if ev.item is None:
+        return
+    pk, sk = item_key(ev.repo.repo_id, ev.item.item_type, ev.item.number)
+    now_iso = utc_now().isoformat()
+    tier = trust_tier_from_association(ev.sender_association)
+    store.put_item(
+        {
+            "PK": pk,
+            "SK": sk,
+            "repo_id": ev.repo.repo_id,
+            "item_type": ev.item.item_type,
+            "number": ev.item.number,
+            "state": state,
+            "trust_tier": tier,
+            "verdict": verdict,
+            "head_sha": ev.item.head_sha or "",
+            "updated_at": now_iso,
+            "GSI1PK": f"REPO#{ev.repo.repo_id}#STATE#{state}",
+            "GSI1SK": now_iso,
+        }
+    )
+
+
+def get_active_session_id(store: DynamoDBStore, repo_id: str) -> str | None:
+    pk, sk = active_session_key(repo_id)
+    rec = store.get_item(pk, sk, consistent_read=True)
+    return str(rec["session_id"]) if rec else None
