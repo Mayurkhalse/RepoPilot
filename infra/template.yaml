@@ -32,6 +32,7 @@ Parameters:
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasBedrockModelId: !Not [!Equals [!Ref BedrockModelId, ""]]
+  HasEmbeddingModelId: !Not [!Equals [!Ref EmbeddingModelId, ""]]
   HasBedrockGuardrailId: !Not [!Equals [!Ref BedrockGuardrailId, ""]]
 
 Globals:
@@ -239,6 +240,10 @@ Resources:
               - !If
                 - HasBedrockModelId
                 - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
+              - !If
+                - HasEmbeddingModelId
+                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
                 - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
               - !If
                 - HasBedrockGuardrailId

@@ -41,7 +41,8 @@ def validate_template(path: Path = _TEMPLATE_PATH) -> list[str]:
     if not isinstance(data, dict):
         return ["Template YAML must decode to a mapping"]
 
-    # 1. Validate all Lambda Handler references resolve to callable Python functions
+    # 1. Validate all Lambda Handler references, env vars, and IAM hygiene
+    valid_fields = {f"REPOPILOT_{name.upper()}" for name in RuntimeSettings.model_fields}
     resources = data.get("Resources") or {}
     fn_count = 0
     for logical_id, res in resources.items():
@@ -62,7 +63,13 @@ def validate_template(path: Path = _TEMPLATE_PATH) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{logical_id}: failed to import '{mod_path}': {exc}")
 
-        # 2. Check IAM policies for wildcard Action: "*"
+        # 2. Validate per-function REPOPILOT_* env vars
+        fn_env = (props.get("Environment") or {}).get("Variables") or {}
+        for env_key in fn_env:
+            if env_key.startswith("REPOPILOT_") and env_key not in valid_fields:
+                errors.append(f"{logical_id}: unknown REPOPILOT env var '{env_key}'")
+
+        # 3. Check IAM policies for wildcard actions, Resource: "*", and AgentRunner secrets
         for policy in props.get("Policies") or []:
             if not isinstance(policy, dict) or "Statement" not in policy:
                 continue
@@ -72,17 +79,28 @@ def validate_template(path: Path = _TEMPLATE_PATH) -> list[str]:
             for stmt in stmts:
                 actions = stmt.get("Action")
                 action_list = [actions] if isinstance(actions, str) else list(actions or [])
-                if "*" in action_list:
-                    errors.append(f"{logical_id}: wildcard IAM Action '*' is forbidden")
+                for act in action_list:
+                    act_str = str(act)
+                    if act_str == "*" or act_str.endswith(":*"):
+                        errors.append(f"{logical_id}: wildcard IAM Action '{act_str}' is forbidden")
+                    if logical_id == "AgentRunnerFn" and act_str.lower().startswith(
+                        "secretsmanager:"
+                    ):
+                        errors.append(
+                            "AgentRunnerFn: Secrets Manager access is forbidden by architecture"
+                        )
+                raw_res = stmt.get("Resource")
+                res_list = [raw_res] if isinstance(raw_res, str) else list(raw_res or [])
+                if any(str(r).strip() == "*" for r in res_list):
+                    errors.append(f"{logical_id}: literal IAM Resource '*' is forbidden")
 
     if fn_count == 0:
         errors.append("No AWS::Serverless::Function resources found in template")
 
-    # 3. Validate global REPOPILOT_* env vars match RuntimeSettings fields
+    # 4. Validate global REPOPILOT_* env vars match RuntimeSettings fields
     globals_env = (
         ((data.get("Globals") or {}).get("Function") or {}).get("Environment") or {}
     ).get("Variables") or {}
-    valid_fields = {f"REPOPILOT_{name.upper()}" for name in RuntimeSettings.model_fields}
     for env_key in globals_env:
         if env_key.startswith("REPOPILOT_") and env_key not in valid_fields:
             errors.append(f"Unknown REPOPILOT env var in Globals: '{env_key}'")
