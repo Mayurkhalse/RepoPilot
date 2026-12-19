@@ -243,7 +243,6 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     import json
 
     from agent.nodes.workflow_nodes import AgentDependencies
-    from core.bedrock import BotoBedrockClient
     from core.config import Config, HolidayModeConfig, RuntimeSettings
     from core.ddb import BotoDynamoDBStore
     from core.ids import reset_correlation_id, set_correlation_id
@@ -253,7 +252,6 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         OrchestratorDependencies,
         process_event_envelope,
     )
-    from plugins.guards.bedrock_guardrails import BedrockGuardrailsGuard
     from plugins.guards.heuristics import HeuristicsGuard
     from plugins.guards.ml_classifier import MLClassifierGuard
     from plugins.output_guards.action_validator import ActionValidatorGuard
@@ -271,17 +269,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         region_name=settings.aws_region,
         endpoint_url=settings.aws_endpoint_url,
     )
-    bedrock_client = (
-        BotoBedrockClient(
-            model_id=settings.bedrock_model_id,
-            embedding_model_id=settings.bedrock_embedding_model_id,
-            guardrail_id=settings.bedrock_guardrail_id,
-            guardrail_version=settings.bedrock_guardrail_version,
-            region_name=settings.aws_region,
-        )
-        if settings.bedrock_model_id
-        else None
-    )
+    # Least-privilege boundary (P1V-005): EventProcessorFn holds NO Bedrock or
+    # GitHub write credentials; agent inference belongs strictly in AgentRunnerFn.
     config = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
     deps = OrchestratorDependencies(
         config=config,
@@ -290,7 +279,6 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         input_guards=[
             HeuristicsGuard(),
             MLClassifierGuard(required=False),
-            BedrockGuardrailsGuard(client=bedrock_client, required=False),
         ],
         output_guards=[
             CommentFilterGuard(
@@ -299,7 +287,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             ),
             ActionValidatorGuard(),
         ],
-        agent_deps=AgentDependencies(bedrock=bedrock_client, store=store),
+        agent_deps=AgentDependencies(bedrock=None, store=store),
     )
 
     records = event.get("Records")

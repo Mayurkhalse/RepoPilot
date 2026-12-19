@@ -86,6 +86,17 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
         region_name=settings.aws_region,
         endpoint_url=settings.aws_endpoint_url,
     )
+    # Strongly consistent incident check (P1V-008): never trust caller incident_level alone
+    repo_obj = raw_state.get("repo")
+    repo_id = (
+        str(repo_obj.get("repo_id") or "")
+        if isinstance(repo_obj, dict)
+        else str(getattr(repo_obj, "repo_id", ""))
+    )
+    if repo_id:
+        active_rec = store.get_item(f"REPO#{repo_id}", "INCIDENT#ACTIVE", consistent_read=True)
+        active_level = int(active_rec.get("level", 0)) if active_rec else 0
+        incident_level = max(incident_level, active_level)
     proposals, retrieved_paths = run_agent_with_context(
         raw_state,  # type: ignore[arg-type]
         verdict=verdict,  # type: ignore[arg-type]

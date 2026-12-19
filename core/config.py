@@ -312,4 +312,7 @@ class RuntimeSettings(BaseSettings):
     bedrock_embedding_model_id: str = ""
     bedrock_guardrail_id: str = ""
     bedrock_guardrail_version: str = "DRAFT"
+    agent_runner_fn: str = ""
+    action_executor_fn: str = ""
+    session_control_fn: str = ""
     require_explicit_merge_approval: bool = True

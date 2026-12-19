@@ -187,6 +187,11 @@ Resources:
       CodeUri: ../
       Handler: functions.event_processor.handler.lambda_handler
       Timeout: 60
+      Environment:
+        Variables:
+          REPOPILOT_AGENT_RUNNER_FN: !Ref AgentRunnerFn
+          REPOPILOT_ACTION_EXECUTOR_FN: !Ref ActionExecutorFn
+          REPOPILOT_SESSION_CONTROL_FN: !Ref SessionControlFn
       Events:
         SQSEvents:
           Type: SQS
