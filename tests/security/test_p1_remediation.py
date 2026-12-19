@@ -346,7 +346,8 @@ def test_comment_filter_grounded_citation_enforcement() -> None:
         == "comment_filter.missing_evidence"
     )
 
-    # Fallback reply always allowed even with empty evidence
+    # Fallback reply allowed ONLY with explicit application-set is_fallback_reply=True
+    ctx_fallback = ctx_empty.model_copy(update={"is_fallback_reply": True})
     assert (
         filt.check(
             ActionProposal(
@@ -355,7 +356,7 @@ def test_comment_filter_grounded_citation_enforcement() -> None:
                 payload={"body": "A maintainer will look at this after 2027-01-02."},
                 source="draft_reply",
             ),
-            ctx_empty,
+            ctx_fallback,
         ).allowed
         is True
     )

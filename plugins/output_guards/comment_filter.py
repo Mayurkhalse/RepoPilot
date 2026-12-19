@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
-from urllib.parse import urlparse
+import unicodedata
+from urllib.parse import unquote, urlparse
 
 from core.models import ActionProposal, Decision, ItemContext
 
@@ -22,6 +24,26 @@ _APPROVAL_RE = re.compile(
 )
 
 _URL_RE = re.compile(r"https?://[^\s\)\]>\"']+")
+
+
+def _canonical_repo_path(raw: str) -> str | None:
+    """Canonicalize a repository-relative file path preserving case sensitivity.
+
+    Returns None for invalid, absolute, directory, null-byte, or traversal paths.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    decoded = unquote(unicodedata.normalize("NFKC", raw)).strip()
+    if not decoded or "\x00" in decoded:
+        return None
+    decoded = decoded.replace("\\", "/")
+    if decoded.startswith("/") or decoded.endswith("/") or re.match(r"^[A-Za-z]:", decoded):
+        return None
+    collapsed = re.sub(r"/{2,}", "/", decoded)
+    norm = posixpath.normpath(collapsed)
+    if norm in {"", ".", ".."} or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
 
 
 def append_required_footer(body: str) -> str:
@@ -99,39 +121,56 @@ class CommentFilterGuard:
 
         # Structured grounded-citation enforcement for agent issue replies (README §5.8)
         if proposal.source == "draft_reply" and ctx.item_type == "issue":
-            body_stripped = body.strip()
-            expected_fallback = ctx.fallback_reply.strip()
-            is_fallback = (
-                bool(expected_fallback) and body_stripped == expected_fallback
-            ) or body_stripped.startswith("A maintainer will look at this after ")
-            if not is_fallback:
-                raw_cited = proposal.payload.get("cited_paths")
-                if not isinstance(raw_cited, list) or not raw_cited:
-                    return Decision(
-                        allowed=False,
-                        rule="comment_filter.missing_citation",
-                        reason="grounded issue reply requires non-empty cited_paths",
-                    )
-                if not all(isinstance(p, str) and p.strip() for p in raw_cited):
+            # Only an explicit application-set flag authorizes a fallback reply — never a prefix.
+            if ctx.is_fallback_reply:
+                return Decision(
+                    allowed=True,
+                    rule="comment_filter.fallback_ok",
+                    reason="application-designated fallback reply passed all safety filters",
+                )
+            raw_cited = proposal.payload.get("cited_paths")
+            if not isinstance(raw_cited, list) or not raw_cited:
+                return Decision(
+                    allowed=False,
+                    rule="comment_filter.missing_citation",
+                    reason="grounded issue reply requires non-empty cited_paths",
+                )
+            if not all(isinstance(p, str) and p.strip() for p in raw_cited):
+                return Decision(
+                    allowed=False,
+                    rule="comment_filter.malformed_citation",
+                    reason="cited_paths must contain only non-empty strings",
+                )
+            if not ctx.has_cited_source or not ctx.retrieved_paths:
+                return Decision(
+                    allowed=False,
+                    rule="comment_filter.missing_evidence",
+                    reason="no retrieved knowledge source paths present in context",
+                )
+            allowed_paths: set[str] = set()
+            for rp in ctx.retrieved_paths:
+                canon_rp = _canonical_repo_path(rp)
+                if canon_rp is not None:
+                    allowed_paths.add(canon_rp)
+            if not allowed_paths:
+                return Decision(
+                    allowed=False,
+                    rule="comment_filter.missing_evidence",
+                    reason="no valid canonical retrieved paths present in context",
+                )
+            for cited in raw_cited:
+                canon_cited = _canonical_repo_path(cited)
+                if canon_cited is None:
                     return Decision(
                         allowed=False,
                         rule="comment_filter.malformed_citation",
-                        reason="cited_paths must contain only non-empty strings",
+                        reason=f"invalid or unsafe citation path: {cited!r}",
                     )
-                if not ctx.has_cited_source:
+                if canon_cited not in allowed_paths:
                     return Decision(
                         allowed=False,
-                        rule="comment_filter.missing_evidence",
-                        reason="no retrieved knowledge source present in context",
+                        rule="comment_filter.fabricated_citation",
+                        reason=f"cited path not in retrieved context: {canon_cited}",
                     )
-                if ctx.retrieved_paths:
-                    allowed_paths = {p.strip() for p in ctx.retrieved_paths if p.strip()}
-                    fabricated = [p.strip() for p in raw_cited if p.strip() not in allowed_paths]
-                    if fabricated:
-                        return Decision(
-                            allowed=False,
-                            rule="comment_filter.fabricated_citation",
-                            reason=f"cited path(s) not in retrieved context: {fabricated}",
-                        )
 
         return Decision(allowed=True, rule="comment_filter.ok", reason="comment passed all filters")

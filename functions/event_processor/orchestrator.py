@@ -502,6 +502,12 @@ def process_event_envelope(
             fallback_text = deps.config.agent.fallback_reply.format(
                 back_on=deps.config.holiday_mode.back_on
             )
+            is_fallback = (
+                not retrieved_paths
+                and len(proposals) == 1
+                and proposals[0].kind == "comment"
+                and str(proposals[0].payload.get("body") or "").strip() == fallback_text.strip()
+            )
             ctx = ItemContext(
                 repo_id=ev.repo.repo_id,
                 item_type="issue",
@@ -510,6 +516,7 @@ def process_event_envelope(
                 has_cited_source=bool(retrieved_paths),
                 retrieved_paths=retrieved_paths,
                 fallback_reply=fallback_text,
+                is_fallback_reply=is_fallback,
                 back_on=deps.config.holiday_mode.back_on,
             )
             executed = _execute_proposals_idempotently(

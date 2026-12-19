@@ -270,6 +270,7 @@ class ItemContext(BaseModel):
     has_cited_source: bool = False
     retrieved_paths: list[str] = Field(default_factory=list)
     fallback_reply: str = ""
+    is_fallback_reply: bool = False
     head_sha: str | None = None
     evidence: list[Evidence] = Field(default_factory=list)
     back_on: str = ""
