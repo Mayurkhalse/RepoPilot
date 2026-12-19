@@ -29,7 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **P0-003 (`ORCH-001`):** Added `functions/event_processor/orchestrator.py` connecting event routing, session/incident checks, normalisation, input guardrails, quarantine, read-only agent invocation, PR classification, CI verification, policy evaluation, idempotent action execution, CI evidence recording, and push state resets.
 
 ### Added
-- 9 new integration & security tests in `tests/integration/test_p0_execution_foundation.py` (57 total tests passing).
+- Comprehensive CI/CD workflows: upgraded `.github/workflows/ci.yml` (Python 3.11/3.12 matrix, quality, mypy, unit/integration/security jobs, coverage XML artifact upload, `--cov-fail-under=75`, infra validation, `ci-gate`) and `.github/workflows/security.yml` (`pip-audit`, `gitleaks`, `ruff --select S`).
+- Static SAM validator `scripts/validate_infra.py` checking Lambda handler callability, `REPOPILOT_*` env vars, and wildcard IAM actions.
+- Shared fixtures in `tests/conftest.py`, adapter/plugin/timer/incident unit tests (`tests/unit/test_core_adapters.py`), session/merge/executor/digest integration tests (`tests/integration/test_session_and_pr_workflows.py`), and Hypothesis property-based security tests (`tests/security/test_security_boundaries.py`).
+- CI documentation in `docs/CI_AND_TESTING.md`.
+- 9 new integration & security tests in `tests/integration/test_p0_execution_foundation.py` (73 total tests passing, 86.98% coverage).
 
 ### Known Limitations
 - Not yet verified against real AWS services, Amazon Bedrock, or a live GitHub App test repository.
