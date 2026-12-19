@@ -16,7 +16,7 @@ from core.ddb import InMemoryDynamoDBStore
 from core.models import ActionProposal, EventKind, ItemContext, KnowledgeHit, RepoRef
 from core.s3 import InMemoryObjectStore
 from functions.action_executor.handler import execute_proposal
-from functions.agent_runner.handler import run_agent
+from functions.agent_runner.handler import run_agent_with_context
 from functions.digest.handler import generate_and_archive_digest
 from functions.event_processor.handler import (
     extract_untrusted_fields,
@@ -215,7 +215,7 @@ def test_full_mvp_pipeline_clean_and_blocked_to_digest() -> None:
         "back_on": "2027-01-02",
         "reply_allowed": True,
     }
-    proposals = run_agent(
+    proposals, retrieved_paths = run_agent_with_context(
         state,
         verdict=verdict.verdict,
         incident_level=0,
@@ -227,7 +227,14 @@ def test_full_mvp_pipeline_clean_and_blocked_to_digest() -> None:
         CommentFilterGuard(link_allowlist=["github.com/org/repo"]),
         ActionValidatorGuard(),
     ]
-    ctx = ItemContext(repo_id="42", item_type="issue", number=10, verdict="clean")
+    ctx = ItemContext(
+        repo_id="42",
+        item_type="issue",
+        number=10,
+        verdict="clean",
+        has_cited_source=bool(retrieved_paths),
+        retrieved_paths=retrieved_paths,
+    )
     for prop in proposals:
         res = execute_proposal(
             prop,
