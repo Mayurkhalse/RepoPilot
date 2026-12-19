@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 48 automated unit, security, and integration tests covering all implemented MVP components.
 
 ### Security
+- **P1.1 (`P1V-001`):** Eliminated `Link`-header SSRF and GitHub Bearer-token exfiltration in `core/github_client.py` (exact HTTPS host/port/path validation, no userinfo/fragment, `follow_redirects=False`, 3xx rejection, canonicalized loop key, secondary rate-limit handling).
+- **P1.1 (`P1V-002`):** Added conditional DynamoDB `MERGE#LOCK` claim, post-lock `VETO#ACTIVE` re-check, and `uncertain_external_outcome` lock preservation in `functions/merge_executor/handler.py`.
+- **P1.1 (`P1V-003`):** Enforced `item_type == "pr"` on `/veto` (prevents issue/PR ID poisoning), in-flight merge lock warning on `/veto`, and `requires_rescreen` merge gate in `execute_merge`.
+- **P1.1 (`P1V-004`):** Removed fallback-prefix bypass in `CommentFilterGuard`; added trusted `ItemContext.is_fallback_reply`, fail-closed empty `retrieved_paths`, and case-preserving `_canonical_repo_path()` validation.
+- **P1.1 (`P1V-005`, `P1V-008`):** Removed in-process `BotoBedrockClient` from `EventProcessorFn`, added Lambda target env vars in `infra/template.yaml`/`RuntimeSettings`, and enforced strongly consistent `INCIDENT#ACTIVE` read in `AgentRunnerFn`.
 - Raw-body HMAC-SHA256 webhook signature verification with constant-time comparison prior to JSON parsing.
 - Agent holds zero GitHub write tokens and exposes zero merge/close/push/approve tools.
 - Merge master switch defaults to `false`; `merge_executor` enforces explicit maintainer approval (`maintainer_ack`) in initial release.
