@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from core.config import Config
 from core.ddb import DynamoDBStore
 from core.github_client import GitHubWriteClient
-from core.models import Classification, Decision, Evidence, MergeJob, PRFacts, RepoState
+from core.models import Classification, Decision, Evidence, MergeJob, PRFacts, RepoState, utc_now
 from core.policy import decide_merge, latest_evidence
 
 
@@ -23,6 +23,11 @@ class MergeExecutionResult:
     merged: bool
     decision: Decision
     merge_commit_sha: str | None = None
+    uncertain_outcome: bool = False
+
+
+def _merge_lock_key(repo_id: str, pr_number: int) -> tuple[str, str]:
+    return f"ITEM#{repo_id}#PR#{pr_number}", "MERGE#LOCK"
 
 
 def execute_merge(
@@ -38,7 +43,13 @@ def execute_merge(
     require_explicit_approval: bool = True,
     store: DynamoDBStore | None = None,
 ) -> MergeExecutionResult:
-    """Re-validate all invariants and execute a SHA-bound merge only when authorised."""
+    """Re-validate invariants, acquire conditional merge lock, and execute SHA-bound merge.
+
+    Note: DynamoDB conditional claims prevent concurrent RepoPilot merge workers and make
+    in-flight merges visible to `/veto`, but cannot make the external GitHub REST call
+    strictly atomic with DynamoDB. Uncertain external failures are persisted explicitly
+    for reconciliation instead of silently releasing the lock.
+    """
     if not state.session_active:
         return MergeExecutionResult(
             merged=False,
@@ -103,16 +114,93 @@ def execute_merge(
             ),
         )
 
-    resp = gh_write.merge_pull_request(
-        repo_full_name,
-        facts.number,
-        expected_sha=facts.head_sha,
-        method=cfg.merge_policy.method,
-    )
+    # Atomic conditional merge claim visible to concurrent workers & /veto
+    lock_pk, lock_sk = _merge_lock_key(job.repo_id, facts.number)
+    if store is not None:
+        claimed = store.put_item(
+            {
+                "PK": lock_pk,
+                "SK": lock_sk,
+                "job_id": job.job_id,
+                "head_sha": facts.head_sha,
+                "status": "merging",
+                "claimed_at": utc_now().isoformat(),
+            },
+            if_not_exists=True,
+        )
+        if not claimed:
+            return MergeExecutionResult(
+                merged=False,
+                decision=Decision(
+                    allowed=False,
+                    rule="merge_lock_contended",
+                    reason="another merge claim or uncertain outcome already exists for this PR",
+                ),
+            )
+        # Re-check veto marker immediately AFTER winning the lock to narrow the race window
+        post_lock_veto = store.get_item(
+            f"ITEM#{job.repo_id}#PR#{facts.number}",
+            "VETO#ACTIVE",
+            consistent_read=True,
+        )
+        if post_lock_veto is not None:
+            store.delete_item(lock_pk, lock_sk)
+            return MergeExecutionResult(
+                merged=False,
+                decision=Decision(
+                    allowed=False,
+                    rule="vetoed",
+                    reason="veto arrived before external merge call; lock released",
+                ),
+            )
+
+    try:
+        resp = gh_write.merge_pull_request(
+            repo_full_name,
+            facts.number,
+            expected_sha=facts.head_sha,
+            method=cfg.merge_policy.method,
+        )
+    except Exception as exc:  # noqa: BLE001 - preserve lock on uncertain external outcome
+        if store is not None:
+            store.put_item(
+                {
+                    "PK": lock_pk,
+                    "SK": lock_sk,
+                    "job_id": job.job_id,
+                    "head_sha": facts.head_sha,
+                    "status": "uncertain_external_outcome",
+                    "error": type(exc).__name__,
+                    "updated_at": utc_now().isoformat(),
+                }
+            )
+        return MergeExecutionResult(
+            merged=False,
+            uncertain_outcome=True,
+            decision=Decision(
+                allowed=False,
+                rule="external_merge_uncertain",
+                reason=f"GitHub merge call failed ({type(exc).__name__}); reconciliation required",
+            ),
+        )
+
+    merge_sha = str(resp.get("sha", ""))
+    if store is not None:
+        store.put_item(
+            {
+                "PK": lock_pk,
+                "SK": lock_sk,
+                "job_id": job.job_id,
+                "head_sha": facts.head_sha,
+                "status": "merged",
+                "merge_commit_sha": merge_sha,
+                "completed_at": utc_now().isoformat(),
+            }
+        )
     return MergeExecutionResult(
         merged=True,
         decision=decision,
-        merge_commit_sha=str(resp.get("sha", "")),
+        merge_commit_sha=merge_sha,
     )
 
 
