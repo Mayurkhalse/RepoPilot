@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Merge master switch defaults to `false`; `merge_executor` enforces explicit maintainer approval (`maintainer_ack`) in initial release.
 - Fail-closed behavior enforced across input guards, output guards, permission checks, policy engine, and verifier plugins.
 
+### Fixed
+- **P0-001 (`SEC-001`):** Implemented `lambda_handler(event, context)` entry points for all 4 SAM-referenced Lambdas (`webhook_intake`, `event_processor`, `action_executor`, `digest`) with lazy AWS Secrets Manager loading (`core/secrets.py`) and SQS partial batch failure reporting.
+- **P0-002 (`PLUG-001`):** Added protocol-compliant action plugin modules (`plugins/actions/comment.py`, `label.py`, `notify.py`, `merge.py`) matching `pyproject.toml` entry points and `core/plugin_api.py`'s `Action` protocol. Hardened `PluginRegistry.discover_entry_points` to fail closed (`fail_closed=True`).
+- **P0-003 (`ORCH-001`):** Added `functions/event_processor/orchestrator.py` connecting event routing, session/incident checks, normalisation, input guardrails, quarantine, read-only agent invocation, PR classification, CI verification, policy evaluation, idempotent action execution, CI evidence recording, and push state resets.
+
+### Added
+- 9 new integration & security tests in `tests/integration/test_p0_execution_foundation.py` (57 total tests passing).
+
 ### Known Limitations
 - Not yet verified against real AWS services, Amazon Bedrock, or a live GitHub App test repository.
 - Deferred STRETCH/ROADMAP features: Dashboard, ECS Fargate sandbox, Step Functions verification workflow, post-merge revert watcher, and self-learning analyser.
