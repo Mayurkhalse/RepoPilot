@@ -4,23 +4,23 @@ Do **not** treat this as implemented — these are prioritised next steps based 
 
 ---
 
-## P0 — Critical Blockers (Must Fix Before Any Deployment)
+## P0 — Critical Blockers (Resolved Locally)
 
-| ID | Task | Affected Files | Acceptance Criteria |
+| ID | Task | Status | Affected Files |
 |---|---|---|---|
-| `SEC-001` | Implement `lambda_handler(event, context)` entry points for all Lambdas wired in SAM | `functions/*/handler.py` | Each Lambda invokes its real handler using Secrets Manager & `Boto*` adapters; `sam local invoke` succeeds |
-| `SEC-002` | Paginate `GitHubRESTClient.get_pr_files` (`per_page=100`, follow `Link` header, fail closed at 3,000-file cap) | `core/github_client.py` | Unit test with mocked 2-page response detects protected file on page 2 |
-| `PLUG-001` | Fix `pyproject.toml` action entry points and align `Action` protocol signature | `pyproject.toml`, `plugins/actions/executors.py`, `core/plugin_api.py` | `PluginRegistry.discover_entry_points("actions")` loads cleanly with zero errors |
-| `ORCH-001` | Implement top-level event-processing orchestrator in `functions/event_processor/handler.py` | `functions/event_processor/handler.py` | SQS record flows through session check → incident level → input guard → quarantine or agent → classifier/policy → executor |
+| `SEC-001` | Implement `lambda_handler(event, context)` entry points for all Lambdas wired in SAM | **Resolved (local)** | `functions/*/handler.py` |
+| `SEC-002` | Paginate `GitHubRESTClient.get_pr_files` (`per_page=100`, follow `Link` header, fail closed at 3,000-file cap) | **Resolved (local)** | `core/github_client.py` |
+| `PLUG-001` | Fix `pyproject.toml` action entry points and align `Action` protocol signature | **Resolved (local)** | `pyproject.toml`, `plugins/actions/*`, `core/registry.py` |
+| `ORCH-001` | Implement top-level event-processing orchestrator in `functions/event_processor/handler.py` | **Resolved (local)** | `functions/event_processor/orchestrator.py` |
 
-## P1 — High-Priority Functional & Security Fixes
+## P1 — High-Priority Functional & Security Fixes (Resolved Locally)
 
-| ID | Task | Affected Files | Acceptance Criteria |
+| ID | Task | Status | Affected Files |
 |---|---|---|---|
-| `SEC-003` | Make `/veto` mutate `MERGEJOB.status = "vetoed"` and `/release` update item state out of `QUARANTINED` | `functions/session_control/handler.py` | Dedicated unit tests assert DDB state mutation and subsequent `execute_merge` refusal |
-| `SEC-004` | Enforce grounded-citation check (`ctx.has_cited_source` / `cited_paths`) in `CommentFilterGuard` | `plugins/output_guards/comment_filter.py` | Issue reply without citation is denied unless it equals the configured fallback reply |
-| `TYPE-001` | Restore clean `mypy` typing in `agent/graph.py` (resolve uncommitted regression on line 72) | `agent/graph.py` | `mypy core agent plugins functions` exits 0 |
-| `SEC-008` | Add `agent_runner`, `session_control`, `merge_executor`, `timer_handler`, `incident_manager`, `AlertEmail` SNS subscription, `DigestTopic`, and S3 lifecycle rules to `infra/template.yaml` | `infra/template.yaml` | `sam validate --lint` passes and all Lambdas have least-privilege IAM |
+| `SEC-003` | Make `/veto` mutate `MERGEJOB.status = "vetoed"` + persist `VETO#ACTIVE`, and `/release` update item state out of `QUARANTINED` with `requires_rescreen=True` | **Resolved (local)** | `functions/session_control/handler.py`, `functions/merge_executor/handler.py` |
+| `SEC-004` | Enforce grounded-citation check (`ctx.has_cited_source` / `cited_paths` vs `retrieved_paths`) in `CommentFilterGuard` | **Resolved (local)** | `plugins/output_guards/comment_filter.py`, `core/models.py`, `functions/agent_runner/handler.py` |
+| `TYPE-001` | Restore clean `mypy` typing in `agent/graph.py` | **Resolved (local)** | `agent/graph.py` |
+| `SEC-008` | Add `agent_runner`, `session_control`, `merge_executor`, `timer_handler`, `incident_manager`, `AlertEmail` SNS subscription, `DigestTopic`, `ScheduleGroup`, and S3 lifecycle rules to `infra/template.yaml` | **Resolved (static validation)** | `infra/template.yaml` |
 
 ## P2 — Incomplete MVP Features & Test Coverage
 
