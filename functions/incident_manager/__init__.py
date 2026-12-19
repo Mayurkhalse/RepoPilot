@@ -1,0 +1,1 @@
+"""Incident manager Lambda package."""

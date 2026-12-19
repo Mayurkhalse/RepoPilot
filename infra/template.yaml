@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: RepoPilot MVP stack (webhook intake, SQS FIFO, DynamoDB, S3, Bedrock, least-privilege IAM).
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  BedrockModelId:
+    Type: String
+    Default: ""
+  EmbeddingModelId:
+    Type: String
+    Default: ""
+  GitHubAppId:
+    Type: String
+    Default: ""
+  AlertEmail:
+    Type: String
+    Default: ""
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        REPOPILOT_ENVIRONMENT: !Ref Stage
+        REPOPILOT_DDB_TABLE_NAME: !Ref RepoPilotTable
+        REPOPILOT_S3_BUCKET_NAME: !Ref ArtifactsBucket
+        REPOPILOT_SQS_QUEUE_URL: !Ref EventsQueue
+        REPOPILOT_BEDROCK_MODEL_ID: !Ref BedrockModelId
+        REPOPILOT_BEDROCK_EMBEDDING_MODEL_ID: !Ref EmbeddingModelId
+        REPOPILOT_GITHUB_APP_ID: !Ref GitHubAppId
+        REPOPILOT_REQUIRE_EXPLICIT_MERGE_APPROVAL: "true"
+
+Resources:
+  WebhookApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Stage
+
+  RepoPilotTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "repopilot-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  EventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600
+
+  EventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt EventsDLQ.Arn
+        maxReceiveCount: 5
+
+  AlarmsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "repopilot-alarms-${Stage}"
+
+  WebhookIntakeFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: functions.webhook_intake.handler.lambda_handler
+      Events:
+        GitHubWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Path: /webhooks/github
+            Method: POST
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !Ref RepoPilotTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref RepoPilotTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt EventsQueue.QueueName
+        - Statement:
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-webhook-secret*"
+
+  EventProcessorFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: functions.event_processor.handler.lambda_handler
+      Events:
+        SQSEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EventsQueue.Arn
+            BatchSize: 1
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RepoPilotTable
+
+  ActionExecutorFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: functions.action_executor.handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RepoPilotTable
+        - Statement:
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
+
+  DigestFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../
+      Handler: functions.digest.handler.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref RepoPilotTable
+        - S3WritePolicy:
+            BucketName: !Ref ArtifactsBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlarmsTopic.TopicName
+
+  DLQNotEmptyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: RepoPilot SQS DLQ has unprocessed events
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EventsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref AlarmsTopic
+
+Outputs:
+  WebhookUrl:
+    Value: !Sub "https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}/webhooks/github"
+  TableName:
+    Value: !Ref RepoPilotTable
+  BucketName:
+    Value: !Ref ArtifactsBucket
+  QueueUrl:
+    Value: !Ref EventsQueue

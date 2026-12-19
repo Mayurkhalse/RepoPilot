@@ -9,5 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Planning and architecture documentation (`docs/IMPLEMENTATION_PLAN.md`, `docs/ARCHITECTURE.md`, `docs/FEATURE_TRACKER.md`, `docs/TECHNICAL_DECISIONS.md`, `docs/SECURITY_IMPLEMENTATION_PLAN.md`).
-- Project foundation: `pyproject.toml`, `.gitignore`, `holiday-mode.example.yml`, `.github/workflows/ci.yml`, `.github/CODEOWNERS`, `Makefile`.
-- Shared `core/` package with typed Pydantic models, strict config validation, plugin protocols & registry, text normalisation, structured JSON logging, ULID/correlation IDs, rate limiting, and AWS/GitHub client abstractions.
+- Project foundation: `pyproject.toml`, `.gitignore`, `holiday-mode.example.yml`, `.github/workflows/ci.yml`, `.github/CODEOWNERS`, `Makefile`, and shared `core/` package.
+- Webhook intake (`functions/webhook_intake/`), session control (`functions/session_control/`), and event processor (`functions/event_processor/`).
+- Layered input guardrails (`plugins/guards/`), trust-tier thresholds, and initial prompt-injection corpus (`tests/fixtures/injection_samples/corpus.json`).
+- Read-only agent workflow (`agent/`), versioned prompts, duplicate detection via float32 embeddings, and grounded reply fallback.
+- Deterministic PR classifier (`plugins/classifiers/rule_based.py`), pure policy engine (`core/policy.py`), PR lifecycle state machine (`core/pr_state.py`), CI verifier (`plugins/verifiers/ci_status.py`), merge executor (`functions/merge_executor/`), and timer router (`functions/timer_handler/`).
+- Output guardrails (`plugins/output_guards/`), action executor (`functions/action_executor/`), welcome-back digest (`functions/digest/`), incident manager (`functions/incident_manager/`), and MVP SAM template (`infra/template.yaml`).
+- 48 automated unit, security, and integration tests covering all implemented MVP components.
+
+### Security
+- Raw-body HMAC-SHA256 webhook signature verification with constant-time comparison prior to JSON parsing.
+- Agent holds zero GitHub write tokens and exposes zero merge/close/push/approve tools.
+- Merge master switch defaults to `false`; `merge_executor` enforces explicit maintainer approval (`maintainer_ack`) in initial release.
+- Fail-closed behavior enforced across input guards, output guards, permission checks, policy engine, and verifier plugins.
+
+### Known Limitations
+- Not yet verified against real AWS services, Amazon Bedrock, or a live GitHub App test repository.
+- Deferred STRETCH/ROADMAP features: Dashboard, ECS Fargate sandbox, Step Functions verification workflow, post-merge revert watcher, and self-learning analyser.
