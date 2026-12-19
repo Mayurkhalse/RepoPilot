@@ -85,6 +85,7 @@ class OrchestratorDependencies:
         Callable[[ActionProposal, str, str, ItemContext, int, int], ActionResult] | None
     ) = None
     session_invoker: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    gh_read_factory: Callable[[str, int], GitHubReadClient] | None = None
 
 
 @dataclass
@@ -676,7 +677,21 @@ def process_event_envelope(
 
         # Route 5: Pull requests -> deterministic classifier + policy + summary
         if ev.event_name == "pull_request" and ev.item.item_type == "pr":
-            if deps.gh_read is None:
+            gh_read = deps.gh_read
+            owns_gh_read = False
+            if gh_read is None and deps.gh_read_factory is not None:
+                try:
+                    gh_read = deps.gh_read_factory(ev.repo.repo_id, ev.repo.installation_id)
+                    owns_gh_read = True
+                except AuthorizationError as exc:
+                    return OrchestrationResult(
+                        handled=False,
+                        route="pull_request_denied",
+                        delivery_id=delivery_id,
+                        verdict=verdict.verdict,
+                        reason=str(exc),
+                    )
+            if gh_read is None:
                 return OrchestrationResult(
                     handled=False,
                     route="pull_request",
@@ -684,25 +699,31 @@ def process_event_envelope(
                     verdict=verdict.verdict,
                     reason="gh_read unavailable for PR file metadata (fail closed)",
                 )
-            files = deps.gh_read.get_pr_files(ev.repo.full_name, ev.item.number)
-            payload_pr = (envelope.get("payload") or {}).get("pull_request") or {}
-            base_sha = str((payload_pr.get("base") or {}).get("sha") or "")
-            head_sha = str(ev.item.head_sha or "")
-            facts = PRFacts(
-                number=ev.item.number,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                files=files,
-                additions=sum(f.additions for f in files),
-                deletions=sum(f.deletions for f in files),
-                trust_tier=tier,
-                guard_verdict=verdict.verdict,
-            )
-            cls = deps.classifier.classify(facts, deps.config)
-            evidence: list[Evidence] = []
-            if head_sha:
-                ci_ev = deps.ci_verifier.verify(facts, _SimpleVerifyContext(ev.repo, deps.gh_read))
-                evidence.append(ci_ev)
+            try:
+                files = gh_read.get_pr_files(ev.repo.full_name, ev.item.number)
+                payload_pr = (envelope.get("payload") or {}).get("pull_request") or {}
+                base_sha = str((payload_pr.get("base") or {}).get("sha") or "")
+                head_sha = str(ev.item.head_sha or "")
+                facts = PRFacts(
+                    number=ev.item.number,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    files=files,
+                    additions=sum(f.additions for f in files),
+                    deletions=sum(f.deletions for f in files),
+                    trust_tier=tier,
+                    guard_verdict=verdict.verdict,
+                )
+                cls = deps.classifier.classify(facts, deps.config)
+                evidence: list[Evidence] = []
+                if head_sha:
+                    ci_ev = deps.ci_verifier.verify(facts, _SimpleVerifyContext(ev.repo, gh_read))
+                    evidence.append(ci_ev)
+            finally:
+                if owns_gh_read:
+                    close_fn = getattr(gh_read, "close", None)
+                    if callable(close_fn):
+                        close_fn()
             decision = decide_merge(
                 facts,
                 cls,

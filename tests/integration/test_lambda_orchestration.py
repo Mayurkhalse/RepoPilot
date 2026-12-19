@@ -11,8 +11,8 @@ import pytest
 from agent.nodes.workflow_nodes import AgentDependencies
 from core.config import Config, HolidayModeConfig
 from core.ddb import InMemoryDynamoDBStore, active_session_key
-from core.errors import ExternalServiceError
-from core.models import ActionProposal, ActionResult, ItemContext
+from core.errors import AuthorizationError, ExternalServiceError
+from core.models import ActionProposal, ActionResult, FileChange, ItemContext
 from core.s3 import InMemoryObjectStore
 from functions.event_processor.handler import lambda_handler
 from functions.event_processor.orchestrator import (
@@ -30,6 +30,7 @@ def _base_deps(
     agent_invoker: Any = None,
     action_invoker: Any = None,
     session_invoker: Any = None,
+    gh_read_factory: Any = None,
 ) -> OrchestratorDependencies:
     cfg = Config(holiday_mode=HolidayModeConfig(back_on="2027-01-10"))
     return OrchestratorDependencies(
@@ -48,6 +49,7 @@ def _base_deps(
         agent_invoker=agent_invoker,
         action_invoker=action_invoker,
         session_invoker=session_invoker,
+        gh_read_factory=gh_read_factory,
     )
 
 
@@ -218,3 +220,98 @@ def test_lambda_handler_reports_batch_item_failure_on_downstream_error(
         resp = lambda_handler(event, None)
 
     assert resp == {"batchItemFailures": [{"itemIdentifier": "msg-fail-1"}]}
+
+
+def _pr_envelope(delivery_id: str) -> dict[str, Any]:
+    return {
+        "delivery_id": delivery_id,
+        "event_name": "pull_request",
+        "payload": {
+            "action": "opened",
+            "repository": {"id": 123, "full_name": "octo/repo", "default_branch": "main"},
+            "installation": {"id": 77},
+            "sender": {"login": "bob"},
+            "pull_request": {
+                "number": 12,
+                "title": "Update README",
+                "body": "Fix typo",
+                "author_association": "CONTRIBUTOR",
+                "user": {"login": "bob"},
+                "base": {"sha": "base123"},
+                "head": {"sha": "head456", "ref": "docs/typo"},
+            },
+        },
+    }
+
+
+@pytest.mark.integration
+def test_pull_request_uses_gh_read_factory_and_closes_client() -> None:
+    store = InMemoryDynamoDBStore()
+    pk, sk = active_session_key("123")
+    store.put_item({"PK": pk, "SK": sk, "session_id": "sess-1"})
+
+    closed: list[bool] = []
+    factory_args: list[tuple[str, int]] = []
+    agent_seen: list[str] = []
+
+    class _FakeReadClient:
+        def get_issue(self, full_name: str, number: int) -> dict[str, Any]:
+            return {}
+
+        def get_pr_files(self, full_name: str, number: int) -> list[FileChange]:
+            return [FileChange(filename="README.md", additions=2, deletions=1)]
+
+        def get_user_permission(self, full_name: str, username: str) -> str:
+            return "read"
+
+        def get_combined_ci_status(self, full_name: str, head_sha: str) -> str:
+            return "success"
+
+        def close(self) -> None:
+            closed.append(True)
+
+    def factory(repo_id: str, installation_id: int) -> _FakeReadClient:
+        factory_args.append((repo_id, installation_id))
+        return _FakeReadClient()
+
+    def agent_invoker(
+        state: Any, verdict: str, incident_level: int
+    ) -> tuple[list[ActionProposal], list[str]]:
+        agent_seen.append(state["classification"].type)
+        return [], []
+
+    deps = _base_deps(store, agent_invoker=agent_invoker, gh_read_factory=factory)
+    res = process_event_envelope(_pr_envelope("deliv-400"), deps)
+
+    assert res.handled is True
+    assert res.route == "pull_request"
+    assert factory_args == [("123", 77)]
+    assert agent_seen == ["docs"]
+    assert closed == [True]
+
+
+@pytest.mark.integration
+def test_pull_request_gh_read_factory_binding_error_fails_closed() -> None:
+    store = InMemoryDynamoDBStore()
+    pk, sk = active_session_key("123")
+    store.put_item({"PK": pk, "SK": sk, "session_id": "sess-1"})
+
+    agent_called = False
+
+    def bad_factory(repo_id: str, installation_id: int) -> Any:
+        raise AuthorizationError("installation binding mismatch")
+
+    def agent_invoker(
+        state: Any, verdict: str, incident_level: int
+    ) -> tuple[list[ActionProposal], list[str]]:
+        nonlocal agent_called
+        agent_called = True
+        return [], []
+
+    deps = _base_deps(store, agent_invoker=agent_invoker, gh_read_factory=bad_factory)
+    res = process_event_envelope(_pr_envelope("deliv-401"), deps)
+
+    assert res.handled is False
+    assert res.route == "pull_request_denied"
+    assert "binding mismatch" in res.reason
+    assert agent_called is False

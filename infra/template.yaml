@@ -213,6 +213,10 @@ Resources:
             FunctionName: !Ref ActionExecutorFn
         - LambdaInvokePolicy:
             FunctionName: !Ref SessionControlFn
+        - Statement:
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
 
   # Security invariant: AgentRunnerFn has ZERO GitHub secrets and ZERO write permissions.
   AgentRunnerFn:

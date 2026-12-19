@@ -262,13 +262,15 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     from agent.nodes.workflow_nodes import AgentDependencies
     from core.config import Config, HolidayModeConfig, RuntimeSettings
-    from core.ddb import BotoDynamoDBStore
+    from core.ddb import BotoDynamoDBStore, verify_repo_installation_binding
     from core.errors import ExternalServiceError
+    from core.github_client import GitHubRESTClient, mint_installation_token
     from core.ids import get_correlation_id, reset_correlation_id, set_correlation_id
     from core.lambda_invoke import invoke_json_lambda
     from core.logging import get_logger, log_event
     from core.models import ActionProposal, ActionResult, ItemContext
     from core.s3 import BotoS3Store
+    from core.secrets import get_secret_string
     from functions.event_processor.orchestrator import (
         OrchestratorDependencies,
         process_event_envelope,
@@ -384,6 +386,29 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
         return _invoke
 
+    def _make_gh_read_factory() -> Any:
+        def _factory(repo_id: str, installation_id: int) -> GitHubRESTClient:
+            verify_repo_installation_binding(store, repo_id, installation_id)
+            private_key_pem = get_secret_string(
+                settings.github_app_key_secret_name,
+                region_name=settings.aws_region,
+                endpoint_url=settings.aws_endpoint_url,
+            )
+            token = mint_installation_token(
+                settings.github_app_id,
+                private_key_pem,
+                installation_id,
+                permissions={
+                    "metadata": "read",
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read",
+                },
+            )
+            return GitHubRESTClient(token)
+
+        return _factory
+
     deps = OrchestratorDependencies(
         config=config,
         store=store,
@@ -409,6 +434,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         session_invoker=_make_session_invoker(settings.session_control_fn)
         if settings.session_control_fn
         else None,
+        gh_read_factory=_make_gh_read_factory() if settings.github_app_id else None,
     )
 
     records = event.get("Records")
