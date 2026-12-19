@@ -6,6 +6,8 @@ Refuses to run on `blocked` verdicts or incident level >= 1.
 
 from __future__ import annotations
 
+from typing import Any
+
 from agent.graph import RepoPilotAgentGraph
 from agent.nodes.workflow_nodes import AgentDependencies
 from agent.state import AgentState
@@ -50,3 +52,48 @@ def run_agent(
         deps=deps,
     )
     return proposals
+
+
+def lambda_handler(event: dict[str, object], context: object) -> dict[str, object]:
+    """AWS Lambda entry point for read-only agent inference (no GitHub write access)."""
+    from core.bedrock import BotoBedrockClient
+    from core.config import RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+
+    payload: dict[str, Any] = event if isinstance(event, dict) else {}
+    verdict = str(payload.get("verdict") or "blocked")
+    if verdict not in {"clean", "suspicious", "blocked"}:
+        return {"ok": False, "error": "invalid_verdict"}
+    incident_level = int(payload.get("incident_level") or 0)
+    raw_state = payload.get("state")
+    if not isinstance(raw_state, dict):
+        return {"ok": False, "error": "missing_state"}
+
+    settings = RuntimeSettings()
+    bedrock = (
+        BotoBedrockClient(
+            model_id=settings.bedrock_model_id,
+            embedding_model_id=settings.bedrock_embedding_model_id,
+            guardrail_id=settings.bedrock_guardrail_id,
+            guardrail_version=settings.bedrock_guardrail_version,
+            region_name=settings.aws_region,
+        )
+        if settings.bedrock_model_id
+        else None
+    )
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    proposals, retrieved_paths = run_agent_with_context(
+        raw_state,  # type: ignore[arg-type]
+        verdict=verdict,  # type: ignore[arg-type]
+        incident_level=incident_level,
+        deps=AgentDependencies(bedrock=bedrock, store=store),
+    )
+    return {
+        "ok": True,
+        "proposals": [p.model_dump(mode="json") for p in proposals],
+        "retrieved_paths": retrieved_paths,
+    }

@@ -20,3 +20,11 @@ def route_timer_event(event: dict[str, Any]) -> dict[str, Any]:
         "target": str(event.get("target") or ""),
         "job_id": str(event.get("job_id") or ""),
     }
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entry point for EventBridge Scheduler one-time timers."""
+    detail = event.get("detail") if isinstance(event.get("detail"), dict) else event
+    if not isinstance(detail, dict):
+        return {"ok": False, "reason": "invalid_event"}
+    return route_timer_event(detail)

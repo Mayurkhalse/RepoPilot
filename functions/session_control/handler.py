@@ -336,3 +336,74 @@ def handle_slash_command(
         )
 
     return CommandResult(handled=False, command=command, message="Unsupported command")
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """AWS Lambda entry point for slash-command and control-plane session operations."""
+    from core.config import Config, HolidayModeConfig, RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+    from core.github_client import GitHubRESTClient, mint_installation_token
+    from core.s3 import BotoS3Store
+    from core.secrets import get_secret_string
+
+    required = ("repo_id", "repo_full_name", "sender_login", "comment_body", "installation_id")
+    if any(not event.get(k) for k in required):
+        return {"ok": False, "error": "missing_required_fields"}
+
+    settings = RuntimeSettings()
+    if not settings.github_app_id:
+        return {"ok": False, "error": "server_misconfigured"}
+
+    private_key_pem = get_secret_string(
+        settings.github_app_key_secret_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    token = mint_installation_token(
+        settings.github_app_id,
+        private_key_pem,
+        int(event["installation_id"]),
+        permissions={"metadata": "read", "members": "read", "issues": "read"},
+    )
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    object_store = BotoS3Store(
+        settings.s3_bucket_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    raw_cfg = event.get("config")
+    config = (
+        Config.model_validate(raw_cfg)
+        if isinstance(raw_cfg, dict)
+        else Config(holiday_mode=HolidayModeConfig(back_on=str(event.get("back_on") or "TBD")))
+    )
+    gh = GitHubRESTClient(token)
+    try:
+        res = handle_slash_command(
+            repo_id=str(event["repo_id"]),
+            repo_full_name=str(event["repo_full_name"]),
+            sender_login=str(event["sender_login"]),
+            comment_body=str(event["comment_body"]),
+            item_number=int(event.get("item_number") or 0),
+            item_type=str(event.get("item_type") or "issue"),
+            head_sha=event.get("head_sha"),
+            config=config,
+            store=store,
+            object_store=object_store,
+            gh_read=gh,
+        )
+        return {
+            "ok": True,
+            "handled": res.handled,
+            "command": res.command,
+            "message": res.message,
+            "session_id": res.session_id,
+        }
+    except AuthorizationError as exc:
+        return {"ok": False, "error": "unauthorized", "message": str(exc)}
+    finally:
+        gh.close()

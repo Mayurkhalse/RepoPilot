@@ -114,3 +114,72 @@ def execute_merge(
         decision=decision,
         merge_commit_sha=str(resp.get("sha", "")),
     )
+
+
+def lambda_handler(event: dict[str, object], context: object) -> dict[str, object]:
+    """AWS Lambda entry point for re-validated, SHA-bound merge execution."""
+    from typing import Any
+
+    from core.config import RuntimeSettings
+    from core.ddb import BotoDynamoDBStore
+    from core.github_client import GitHubRESTClient, mint_installation_token
+    from core.secrets import get_secret_string
+
+    payload: dict[str, Any] = event if isinstance(event, dict) else {}
+    required = (
+        "repo_full_name",
+        "installation_id",
+        "job",
+        "facts",
+        "classification",
+        "evidence",
+        "config",
+        "state",
+    )
+    missing = [k for k in required if k not in payload]
+    if missing:
+        return {"ok": False, "merged": False, "error": f"missing_fields:{missing}"}
+
+    settings = RuntimeSettings()
+    if not settings.github_app_id:
+        return {"ok": False, "merged": False, "error": "server_misconfigured"}
+
+    private_key_pem = get_secret_string(
+        settings.github_app_key_secret_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    token = mint_installation_token(
+        settings.github_app_id,
+        private_key_pem,
+        int(payload["installation_id"]),
+        permissions={"contents": "write", "pull_requests": "write"},
+    )
+    store = BotoDynamoDBStore(
+        settings.ddb_table_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    gh = GitHubRESTClient(token)
+    try:
+        res = execute_merge(
+            repo_full_name=str(payload["repo_full_name"]),
+            job=MergeJob.model_validate(payload["job"]),
+            facts=PRFacts.model_validate(payload["facts"]),
+            cls=Classification.model_validate(payload["classification"]),
+            evidence=[Evidence.model_validate(e) for e in payload["evidence"]],
+            cfg=Config.model_validate(payload["config"]),
+            state=RepoState.model_validate(payload["state"]),
+            gh_write=gh,
+            require_explicit_approval=settings.require_explicit_merge_approval,
+            store=store,
+        )
+        return {
+            "ok": True,
+            "merged": res.merged,
+            "rule": res.decision.rule,
+            "reason": res.decision.reason,
+            "merge_commit_sha": res.merge_commit_sha,
+        }
+    finally:
+        gh.close()
