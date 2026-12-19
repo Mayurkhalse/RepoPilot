@@ -242,10 +242,22 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """AWS Lambda entry point for SQS FIFO event batches with partial batch failures."""
     import json
 
-    from core.config import RuntimeSettings
+    from agent.nodes.workflow_nodes import AgentDependencies
+    from core.bedrock import BotoBedrockClient
+    from core.config import Config, HolidayModeConfig, RuntimeSettings
     from core.ddb import BotoDynamoDBStore
     from core.ids import reset_correlation_id, set_correlation_id
     from core.logging import get_logger, log_event
+    from core.s3 import BotoS3Store
+    from functions.event_processor.orchestrator import (
+        OrchestratorDependencies,
+        process_event_envelope,
+    )
+    from plugins.guards.bedrock_guardrails import BedrockGuardrailsGuard
+    from plugins.guards.heuristics import HeuristicsGuard
+    from plugins.guards.ml_classifier import MLClassifierGuard
+    from plugins.output_guards.action_validator import ActionValidatorGuard
+    from plugins.output_guards.comment_filter import CommentFilterGuard
 
     logger = get_logger(__name__)
     settings = RuntimeSettings()
@@ -253,6 +265,41 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         settings.ddb_table_name,
         region_name=settings.aws_region,
         endpoint_url=settings.aws_endpoint_url,
+    )
+    object_store = BotoS3Store(
+        settings.s3_bucket_name,
+        region_name=settings.aws_region,
+        endpoint_url=settings.aws_endpoint_url,
+    )
+    bedrock_client = (
+        BotoBedrockClient(
+            model_id=settings.bedrock_model_id,
+            embedding_model_id=settings.bedrock_embedding_model_id,
+            guardrail_id=settings.bedrock_guardrail_id,
+            guardrail_version=settings.bedrock_guardrail_version,
+            region_name=settings.aws_region,
+        )
+        if settings.bedrock_model_id
+        else None
+    )
+    config = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
+    deps = OrchestratorDependencies(
+        config=config,
+        store=store,
+        object_store=object_store,
+        input_guards=[
+            HeuristicsGuard(),
+            MLClassifierGuard(required=False),
+            BedrockGuardrailsGuard(client=bedrock_client, required=False),
+        ],
+        output_guards=[
+            CommentFilterGuard(
+                link_allowlist=config.guardrails.output.link_allowlist,
+                max_chars=config.guardrails.output.max_comment_chars,
+            ),
+            ActionValidatorGuard(),
+        ],
+        agent_deps=AgentDependencies(bedrock=bedrock_client, store=store),
     )
 
     records = event.get("Records")
@@ -273,38 +320,18 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             delivery_id = str(envelope.get("delivery_id") or message_id)
             token = set_correlation_id(delivery_id)
             try:
-                ev = normalise_webhook_event(envelope)
-                incident_level = get_active_incident_level(store, ev.repo.repo_id)
-                if incident_level >= 3:
-                    log_event(
-                        logger,
-                        30,
-                        "Event held in queue at incident level 3 (halt)",
-                        repo_id=ev.repo.repo_id,
-                    )
-                    if message_id:
-                        failures.append({"itemIdentifier": message_id})
-                    continue
-
-                session_id = get_active_session_id(store, ev.repo.repo_id)
-                if session_id and ev.item is not None:
-                    upsert_item_state(store, ev, state="RECEIVED")
-                    log_activity(
-                        store,
-                        session_id,
-                        EventKind.ITEM_OPENED,
-                        item_ref=ev.item.target,
-                        actor=ev.sender_login or "github",
-                        summary=f"Received {ev.event_name}:{ev.action} for {ev.item.target}",
-                    )
-                else:
-                    log_event(
-                        logger,
-                        20,
-                        "Processed non-item or inactive-session event",
-                        repo_id=ev.repo.repo_id,
-                        event_name=ev.event_name,
-                    )
+                result = process_event_envelope(envelope, deps)
+                if result.retryable and message_id:
+                    failures.append({"itemIdentifier": message_id})
+                log_event(
+                    logger,
+                    20,
+                    "Processed SQS event record",
+                    route=result.route,
+                    handled=result.handled,
+                    verdict=result.verdict or "",
+                    reason=result.reason,
+                )
             finally:
                 reset_correlation_id(token)
         except Exception as exc:  # noqa: BLE001 - report per-record partial batch failure
