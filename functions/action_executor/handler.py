@@ -17,8 +17,9 @@ from core.models import ActionProposal, ActionResult, EventKind, ItemContext
 from core.plugin_api import OutputGuard
 from core.rate_limit import RateLimiter
 from functions.event_processor.handler import log_activity
-from plugins.actions.executors import CommentAction, LabelAction
-from plugins.output_guards.comment_filter import append_required_footer
+from plugins.actions.comment import CommentAction
+from plugins.actions.label import LabelAction
+from plugins.actions.notify import NotifyAction
 
 
 def execute_proposal(
@@ -120,20 +121,40 @@ def execute_proposal(
                 rule="rate_limit",
                 reason=str(exc),
             )
-        body = str(proposal.payload.get("body", ""))
-        if config.guardrails.output.required_footer:
-            body = append_required_footer(body)
-        final_proposal = proposal.model_copy(update={"payload": {**proposal.payload, "body": body}})
-        res = CommentAction().execute(repo_full_name, ctx.number, final_proposal, gh_write)
-        log_activity(
-            store,
-            session_id,
-            EventKind.REPLY_POSTED,
-            item_ref=proposal.target,
-            summary="Posted automated comment",
-            decision="allowed",
-            reason="output_guards_passed",
+        comment_proposal = proposal.model_copy(
+            update={
+                "payload": {
+                    **proposal.payload,
+                    "repo_full_name": repo_full_name,
+                    "number": ctx.number,
+                    "ctx": ctx,
+                    "link_allowlist": config.guardrails.output.link_allowlist,
+                    "max_chars": config.guardrails.output.max_comment_chars,
+                    "required_footer": config.guardrails.output.required_footer,
+                }
+            }
         )
+        res = CommentAction().execute(comment_proposal, gh_write)
+        if res.executed:
+            log_activity(
+                store,
+                session_id,
+                EventKind.REPLY_POSTED,
+                item_ref=proposal.target,
+                summary="Posted automated comment",
+                decision="allowed",
+                reason="output_guards_passed",
+            )
+        else:
+            log_activity(
+                store,
+                session_id,
+                EventKind.REPLY_BLOCKED,
+                item_ref=proposal.target,
+                summary="Comment action rejected",
+                decision="denied",
+                reason=res.reason,
+            )
         return res
 
     if proposal.kind == "label":
@@ -148,32 +169,44 @@ def execute_proposal(
                 rule="rate_limit",
                 reason=str(exc),
             )
-        res = LabelAction().execute(repo_full_name, ctx.number, proposal, gh_write)
-        log_activity(
-            store,
-            session_id,
-            EventKind.LABEL_APPLIED,
-            item_ref=proposal.target,
-            summary=res.reason,
-            decision="allowed",
-            reason="output_guards_passed",
+        label_proposal = proposal.model_copy(
+            update={
+                "payload": {
+                    **proposal.payload,
+                    "repo_full_name": repo_full_name,
+                    "number": ctx.number,
+                    "ctx": ctx,
+                }
+            }
         )
+        res = LabelAction().execute(label_proposal, gh_write)
+        if res.executed:
+            log_activity(
+                store,
+                session_id,
+                EventKind.LABEL_APPLIED,
+                item_ref=proposal.target,
+                summary=res.reason,
+                decision="allowed",
+                reason="output_guards_passed",
+            )
+        else:
+            log_activity(
+                store,
+                session_id,
+                EventKind.REPLY_BLOCKED,
+                item_ref=proposal.target,
+                summary="Label action rejected",
+                decision="denied",
+                reason=res.reason,
+            )
         return res
 
     if proposal.kind == "notify":
-        if notifier is not None:
-            notifier(
-                str(proposal.payload.get("subject", "RepoPilot Notification")),
-                str(proposal.payload.get("message", "")),
-            )
-        return ActionResult(
-            allowed=True,
-            executed=notifier is not None,
-            kind="notify",
-            target=proposal.target,
-            rule="notify",
-            reason="notification dispatched" if notifier else "no notifier configured",
+        notify_adapter = (
+            (lambda subj, msg, _recips: notifier(subj, msg)) if notifier is not None else None
         )
+        return NotifyAction(notifier=notify_adapter).execute(proposal, gh_write)
 
     return ActionResult(
         allowed=False,
