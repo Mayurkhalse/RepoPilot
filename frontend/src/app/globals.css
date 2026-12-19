@@ -1,0 +1,61 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --canvas: #ffffff;
+  --canvas-subtle: #f6f8fa;
+  --canvas-inset: #eff1f3;
+  --border: #d0d7de;
+  --border-muted: #d8dee4;
+  --fg: #1f2328;
+  --fg-muted: #656d76;
+  --fg-subtle: #8c959f;
+  --accent: #0969da;
+  --accent-subtle: #ddf4ff;
+  --open: #1a7f37;
+  --open-subtle: #dafbe1;
+  --merged: #8250df;
+  --merged-subtle: #fbefff;
+  --danger: #cf222e;
+  --danger-subtle: #ffebe9;
+  --attention: #9a6700;
+  --attention-subtle: #fff8c5;
+}
+
+.dark {
+  --canvas: #0d1117;
+  --canvas-subtle: #161b22;
+  --canvas-inset: #010409;
+  --border: #30363d;
+  --border-muted: #21262d;
+  --fg: #e6edf3;
+  --fg-muted: #848d97;
+  --fg-subtle: #6e7681;
+  --accent: #2f81f7;
+  --accent-subtle: rgba(56, 139, 253, 0.15);
+  --open: #3fb950;
+  --open-subtle: rgba(46, 160, 67, 0.15);
+  --merged: #a371f7;
+  --merged-subtle: rgba(163, 113, 247, 0.15);
+  --danger: #f85149;
+  --danger-subtle: rgba(248, 81, 73, 0.15);
+  --attention: #d29922;
+  --attention-subtle: rgba(187, 128, 9, 0.15);
+}
+
+html,
+body {
+  background-color: var(--canvas);
+  color: var(--fg);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+* {
+  border-color: var(--border);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
