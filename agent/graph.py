@@ -6,7 +6,7 @@ Keeps LangGraph behind the `AgentRuntime` protocol so alternative runtimes
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol
 
 from agent.nodes.workflow_nodes import (
     AgentDependencies,
@@ -33,7 +33,7 @@ class RepoPilotAgentGraph:
         self._deps = deps
         self._langgraph_app = self._try_build_langgraph()
 
-    def _try_build_langgraph(self) -> object | None:
+    def _try_build_langgraph(self) -> Any | None:
         try:
             from langgraph.graph import END, StateGraph  # type: ignore[import-untyped]
         except ImportError:
@@ -60,9 +60,9 @@ class RepoPilotAgentGraph:
         graph.add_edge("detect_duplicate", "retrieve_knowledge")
         graph.add_conditional_edges(
             "retrieve_knowledge",
-            lambda s: "reply"
-            if (s.get("mode") == "normal" and s.get("reply_allowed", True))
-            else "skip",
+            lambda s: (
+                "reply" if (s.get("mode") == "normal" and s.get("reply_allowed", True)) else "skip"
+            ),
             {"reply": "draft_reply", "skip": "build_proposals"},
         )
         graph.add_edge("draft_reply", "build_proposals")
@@ -73,7 +73,8 @@ class RepoPilotAgentGraph:
 
     def invoke(self, state: AgentState) -> AgentState:
         if self._langgraph_app is not None:
-            return self._langgraph_app.invoke(state)  # type: ignore[attr-defined,no-any-return]
+            result: AgentState = self._langgraph_app.invoke(state)
+            return result
 
         # Identical typed sequential execution when langgraph is not installed locally.
         s = load_context(dict(state), self._deps)  # type: ignore[arg-type]

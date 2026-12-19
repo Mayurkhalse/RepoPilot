@@ -21,7 +21,7 @@ from functions.event_processor.handler import (
 from functions.session_control.handler import handle_slash_command
 from functions.webhook_intake.handler import InMemorySQSFifoQueue, handle_webhook
 
-_SECRET = "test-webhook-secret-xyz"
+_SECRET = "test-webhook-secret-xyz"  # noqa: S105
 
 
 def _sign(body: bytes, secret: str = _SECRET) -> str:
@@ -72,7 +72,7 @@ def test_webhook_rejects_forged_signature() -> None:
             "headers": {
                 "X-GitHub-Event": "issues",
                 "X-GitHub-Delivery": "del-1",
-                "X-Hub-Signature-256": _sign(raw, secret="wrong-secret"),
+                "X-Hub-Signature-256": _sign(raw, secret="wrong-secret"),  # noqa: S106
             },
             "body": raw.decode(),
         },
@@ -110,7 +110,10 @@ def test_webhook_verifies_raw_whitespace_and_base64() -> None:
     store.put_item({"PK": pk, "SK": sk, "session_id": "s1"})
 
     # Exact raw bytes with non-canonical whitespace
-    raw = b'{\n  "action": "opened", "repository": {"id": 42, "full_name": "org/repo"}, "issue": {"number": 7}\n}'
+    raw = (
+        b'{\n  "action": "opened", "repository": {"id": 42, "full_name": "org/repo"}, '
+        b'"issue": {"number": 7}\n}'
+    )
     resp = handle_webhook(
         {
             "headers": {

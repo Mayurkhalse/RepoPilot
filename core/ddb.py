@@ -15,7 +15,9 @@ from core.errors import ExternalServiceError
 
 
 class DynamoDBStore(Protocol):
-    def get_item(self, pk: str, sk: str, *, consistent_read: bool = False) -> dict[str, Any] | None: ...
+    def get_item(
+        self, pk: str, sk: str, *, consistent_read: bool = False
+    ) -> dict[str, Any] | None: ...
 
     def put_item(
         self,

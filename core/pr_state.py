@@ -26,10 +26,14 @@ class PRLifecycleState(StrEnum):
 
 ALLOWED_TRANSITIONS: dict[PRLifecycleState, frozenset[PRLifecycleState]] = {
     PRLifecycleState.RECEIVED: frozenset({PRLifecycleState.SCREENED}),
-    PRLifecycleState.SCREENED: frozenset({PRLifecycleState.QUARANTINED, PRLifecycleState.CLASSIFIED}),
+    PRLifecycleState.SCREENED: frozenset(
+        {PRLifecycleState.QUARANTINED, PRLifecycleState.CLASSIFIED}
+    ),
     PRLifecycleState.QUARANTINED: frozenset({PRLifecycleState.CLASSIFIED}),
     PRLifecycleState.CLASSIFIED: frozenset({PRLifecycleState.SUMMARISED}),
-    PRLifecycleState.SUMMARISED: frozenset({PRLifecycleState.ESCALATED, PRLifecycleState.VERIFYING}),
+    PRLifecycleState.SUMMARISED: frozenset(
+        {PRLifecycleState.ESCALATED, PRLifecycleState.VERIFYING}
+    ),
     PRLifecycleState.VERIFYING: frozenset(
         {PRLifecycleState.VERIFY_FAILED, PRLifecycleState.AWAITING_VETO, PRLifecycleState.RECEIVED}
     ),

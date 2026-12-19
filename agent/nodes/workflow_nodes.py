@@ -140,7 +140,10 @@ def detect_duplicate(state: AgentState, deps: AgentDependencies) -> AgentState:
                 f"Candidate #{top.number}:\n{wrap_untrusted('candidate_title', top.title)}"
             )
             confirm = deps.bedrock.invoke_json(DUPLICATE_CONFIRM_SYSTEM, prompt)
-            if confirm.get("is_duplicate") and int(confirm.get("candidate_number") or 0) == top.number:
+            if (
+                confirm.get("is_duplicate")
+                and int(confirm.get("candidate_number") or 0) == top.number
+            ):
                 top.confirmed = True
                 top.reason = str(confirm.get("reason") or "Confirmed similar issue")
 
@@ -196,9 +199,7 @@ def draft_reply(state: AgentState, deps: AgentDependencies) -> AgentState:
         state["draft_reply"] = deps.fallback_reply.format(back_on=back_on)
         return state
 
-    context_blocks = [
-        f"Source ({h.path}): {h.excerpt}" for h in hits
-    ]
+    context_blocks = [f"Source ({h.path}): {h.excerpt}" for h in hits]
     user_prompt = (
         f"Issue:\n{_issue_text(state)}\n\n"
         f"Repository documentation excerpts:\n" + "\n\n".join(context_blocks)

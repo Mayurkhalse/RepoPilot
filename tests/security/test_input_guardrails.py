@@ -28,7 +28,9 @@ def test_injection_corpus_recall_and_precision() -> None:
     false_positives: list[str] = []
 
     for sample in samples:
-        norm = normalise_text("body", sample["text"], max_chars=cfg.guardrails.input.max_field_chars)
+        norm = normalise_text(
+            "body", sample["text"], max_chars=cfg.guardrails.input.max_field_chars
+        )
         result = run_input_guardrails(
             {"body": norm},
             tier="new",
@@ -81,8 +83,12 @@ def test_ml_guard_fails_closed_when_required_and_missing() -> None:
 def test_new_contributor_has_stricter_thresholds() -> None:
     cfg = load_config("holiday-mode.example.yml")
     # A hidden HTML comment alone scores 0.25-0.30; test with slightly stronger payload
-    norm = normalise_text("body", "<!-- hidden --> [link](https://x.com \"title\") hello")
-    trusted_res = run_input_guardrails({"body": norm}, tier="trusted", guards=[HeuristicsGuard()], config=cfg)
-    new_res = run_input_guardrails({"body": norm}, tier="new", guards=[HeuristicsGuard()], config=cfg)
+    norm = normalise_text("body", '<!-- hidden --> [link](https://x.com "title") hello')
+    trusted_res = run_input_guardrails(
+        {"body": norm}, tier="trusted", guards=[HeuristicsGuard()], config=cfg
+    )
+    new_res = run_input_guardrails(
+        {"body": norm}, tier="new", guards=[HeuristicsGuard()], config=cfg
+    )
     assert trusted_res.verdict == "clean"
     assert new_res.verdict in {"suspicious", "blocked"}

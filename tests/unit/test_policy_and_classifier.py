@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -58,10 +58,14 @@ def test_classifier_rules_order() -> None:
     assert docs.type == "docs"
     assert docs.risk_level == "low"
 
-    fix = clf.classify(_facts([FileChange(filename="core/ids.py", status="modified", additions=4)]), cfg)
+    fix = clf.classify(
+        _facts([FileChange(filename="core/ids.py", status="modified", additions=4)]), cfg
+    )
     assert fix.type == "small_fix"
 
-    feat = clf.classify(_facts([FileChange(filename="core/new_mod.py", status="added", additions=120)]), cfg)
+    feat = clf.classify(
+        _facts([FileChange(filename="core/new_mod.py", status="added", additions=120)]), cfg
+    )
     assert feat.type == "feature"
 
 
@@ -81,7 +85,9 @@ def test_policy_hard_floor_invariants(
     trust_tier: str, verdict: str, filename: str, expected_rule: str
 ) -> None:
     cfg = _cfg(merge_enabled=True)
-    facts = _facts([FileChange(filename=filename, additions=2)], trust_tier=trust_tier, guard_verdict=verdict)
+    facts = _facts(
+        [FileChange(filename=filename, additions=2)], trust_tier=trust_tier, guard_verdict=verdict
+    )
     cls = Classification(type="docs", size_tier="xs", risk_level="low")
     ev = [Evidence(kind="ci", status="pass", head_sha="sha-1")]
     state = RepoState(session_active=True)
@@ -108,9 +114,30 @@ def test_policy_denies_when_master_switch_off_or_breaker_or_incident() -> None:
     cls = Classification(type="docs", size_tier="xs", risk_level="low")
     ev = [Evidence(kind="ci", status="pass", head_sha="sha-1")]
 
-    assert decide_merge(facts, cls, ev, _cfg(merge_enabled=False), RepoState(session_active=True)).rule == "master_switch"
-    assert decide_merge(facts, cls, ev, _cfg(merge_enabled=True), RepoState(session_active=True, breaker_tripped=True)).rule == "circuit_breaker"
-    assert decide_merge(facts, cls, ev, _cfg(merge_enabled=True), RepoState(session_active=True, incident_level=1)).rule == "incident"
+    assert (
+        decide_merge(facts, cls, ev, _cfg(merge_enabled=False), RepoState(session_active=True)).rule
+        == "master_switch"
+    )
+    assert (
+        decide_merge(
+            facts,
+            cls,
+            ev,
+            _cfg(merge_enabled=True),
+            RepoState(session_active=True, breaker_tripped=True),
+        ).rule
+        == "circuit_breaker"
+    )
+    assert (
+        decide_merge(
+            facts,
+            cls,
+            ev,
+            _cfg(merge_enabled=True),
+            RepoState(session_active=True, incident_level=1),
+        ).rule
+        == "incident"
+    )
 
 
 @pytest.mark.security
@@ -142,7 +169,7 @@ def test_merge_executor_requires_explicit_approval_in_v1() -> None:
         repo_id="1",
         pr_number=5,
         verified_sha="sha-1",
-        veto_until=datetime.now(timezone.utc),
+        veto_until=datetime.now(UTC),
     )
     res = execute_merge(
         repo_full_name="org/repo",

@@ -42,7 +42,7 @@ class AgentConfig(StrictModel):
     mode: Literal["comment_only", "comment_and_merge"] = "comment_only"
     reply_to_issues: bool = True
     reply_sources: list[Literal["readme", "docs", "closed_issues"]] = Field(
-        default_factory=lambda: ["readme", "docs", "closed_issues"]
+        default_factory=lambda: ["readme", "docs", "closed_issues"]  # type: ignore[arg-type]
     )
     fallback_reply: str = "A maintainer will look at this after {back_on}."
     duplicate_threshold: float = Field(default=0.88, ge=0.0, le=1.0)
@@ -60,9 +60,15 @@ class TierThresholds(StrictModel):
 
 
 class InputGuardThresholds(StrictModel):
-    trusted: TierThresholds = Field(default_factory=lambda: TierThresholds(suspicious=0.60, blocked=0.90))
-    known: TierThresholds = Field(default_factory=lambda: TierThresholds(suspicious=0.45, blocked=0.80))
-    new: TierThresholds = Field(default_factory=lambda: TierThresholds(suspicious=0.30, blocked=0.65))
+    trusted: TierThresholds = Field(
+        default_factory=lambda: TierThresholds(suspicious=0.60, blocked=0.90)
+    )
+    known: TierThresholds = Field(
+        default_factory=lambda: TierThresholds(suspicious=0.45, blocked=0.80)
+    )
+    new: TierThresholds = Field(
+        default_factory=lambda: TierThresholds(suspicious=0.30, blocked=0.65)
+    )
 
 
 class InputGuardConfig(StrictModel):
@@ -92,7 +98,9 @@ class SizeThreshold(StrictModel):
 
 class PRSizeConfig(StrictModel):
     small: SizeThreshold = Field(default_factory=lambda: SizeThreshold(max_lines=50, max_files=2))
-    medium: SizeThreshold = Field(default_factory=lambda: SizeThreshold(max_lines=300, max_files=10))
+    medium: SizeThreshold = Field(
+        default_factory=lambda: SizeThreshold(max_lines=300, max_files=10)
+    )
 
 
 class PRClassificationConfig(StrictModel):
@@ -142,10 +150,10 @@ class HardFloorConfig(StrictModel):
         default_factory=lambda: [".github/workflows/**", "**/auth/**", "package.json"]
     )
     never_merge_trust_tiers: list[Literal["trusted", "known", "new"]] = Field(
-        default_factory=lambda: ["new"]
+        default_factory=lambda: ["new"]  # type: ignore[arg-type]
     )
     never_merge_verdicts: list[Literal["clean", "suspicious", "blocked"]] = Field(
-        default_factory=lambda: ["suspicious", "blocked"]
+        default_factory=lambda: ["suspicious", "blocked"]  # type: ignore[arg-type]
     )
     require_ci_pass: bool = True
     override: HardFloorOverride = Field(default_factory=HardFloorOverride)
@@ -251,9 +259,7 @@ class Config(StrictModel):
         # Rule 3: Any allowed merge type must require 'ci'
         for pr_type, rule in self.merge_policy.types.items():
             if rule.allow and "ci" not in rule.requires:
-                raise ValueError(
-                    f"merge_policy.types.{pr_type}.allow requires 'ci' in requires"
-                )
+                raise ValueError(f"merge_policy.types.{pr_type}.allow requires 'ci' in requires")
         return self
 
 
@@ -300,8 +306,8 @@ class RuntimeSettings(BaseSettings):
     sns_topic_arn: str = ""
     ses_sender_email: str = ""
     github_app_id: str = ""
-    github_webhook_secret_name: str = "repopilot/github-webhook-secret"
-    github_app_key_secret_name: str = "repopilot/github-app-key"
+    github_webhook_secret_name: str = "repopilot/github-webhook-secret"  # noqa: S105
+    github_app_key_secret_name: str = "repopilot/github-app-key"  # noqa: S105
     bedrock_model_id: str = ""
     bedrock_embedding_model_id: str = ""
     bedrock_guardrail_id: str = ""

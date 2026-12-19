@@ -57,8 +57,7 @@ def run_input_guardrails(
             ):
                 force_blocked = True
             elif any(
-                r.startswith("guard_exception:") or r.endswith(":fail_closed")
-                for r in res.reasons
+                r.startswith("guard_exception:") or r.endswith(":fail_closed") for r in res.reasons
             ):
                 force_suspicious = True
             for r in res.reasons:

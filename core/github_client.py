@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from core.errors import ExternalServiceError
 from core.models import FileChange
@@ -61,7 +61,9 @@ def create_github_app_jwt(app_id: str, private_key_pem: str, *, ttl_seconds: int
         f"{_b64url(json.dumps(payload, separators=(',', ':')).encode())}"
     )
     key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
-    signature = key.sign(signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())  # type: ignore[union-attr]
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise ExternalServiceError("GitHub App private key must be an RSA key for RS256 signing")
+    signature = key.sign(signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
     return f"{signing_input}.{_b64url(signature)}"
 
 
@@ -134,7 +136,9 @@ class GitHubRESTClient:
 
     def post_comment(self, full_name: str, number: int, body: str) -> dict[str, Any]:
         return dict(
-            self._request("POST", f"/repos/{full_name}/issues/{number}/comments", json={"body": body})
+            self._request(
+                "POST", f"/repos/{full_name}/issues/{number}/comments", json={"body": body}
+            )
         )
 
     def add_labels(self, full_name: str, number: int, labels: list[str]) -> list[str]:

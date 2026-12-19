@@ -10,7 +10,9 @@ class CommentAction:
     name = "comment"
     kind = "comment"
 
-    def execute(self, repo_full_name: str, number: int, proposal: ActionProposal, gh: GitHubWriteClient) -> ActionResult:
+    def execute(
+        self, repo_full_name: str, number: int, proposal: ActionProposal, gh: GitHubWriteClient
+    ) -> ActionResult:
         body = str(proposal.payload.get("body", ""))
         resp = gh.post_comment(repo_full_name, number, body)
         return ActionResult(
@@ -28,7 +30,9 @@ class LabelAction:
     name = "label"
     kind = "label"
 
-    def execute(self, repo_full_name: str, number: int, proposal: ActionProposal, gh: GitHubWriteClient) -> ActionResult:
+    def execute(
+        self, repo_full_name: str, number: int, proposal: ActionProposal, gh: GitHubWriteClient
+    ) -> ActionResult:
         labels = [str(lbl) for lbl in (proposal.payload.get("labels") or [])]
         applied = gh.add_labels(repo_full_name, number, labels)
         return ActionResult(

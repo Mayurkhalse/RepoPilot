@@ -119,7 +119,11 @@ def test_issue_triage_grounded_reply_and_duplicate_flag() -> None:
         bedrock=bedrock,
         store=store,
         knowledge=_FakeKnowledge(
-            [KnowledgeHit(path="README.md", chunk_id="0", excerpt="Run pip install -e .", score=0.95)]
+            [
+                KnowledgeHit(
+                    path="README.md", chunk_id="0", excerpt="Run pip install -e .", score=0.95
+                )
+            ]
         ),
     )
     state: AgentState = {

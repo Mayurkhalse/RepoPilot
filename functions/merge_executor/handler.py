@@ -40,7 +40,9 @@ def execute_merge(
     if not state.session_active:
         return MergeExecutionResult(
             merged=False,
-            decision=Decision(allowed=False, rule="session_inactive", reason="holiday session inactive"),
+            decision=Decision(
+                allowed=False, rule="session_inactive", reason="holiday session inactive"
+            ),
         )
     if job.status == "vetoed":
         return MergeExecutionResult(

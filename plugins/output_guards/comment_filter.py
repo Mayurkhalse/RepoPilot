@@ -7,9 +7,7 @@ from urllib.parse import urlparse
 
 from core.models import ActionProposal, Decision, ItemContext
 
-REQUIRED_FOOTER = (
-    "\n\n---\n*Automated reply from RepoPilot while the maintainer is away.*"
-)
+REQUIRED_FOOTER = "\n\n---\n*Automated reply from RepoPilot while the maintainer is away.*"
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(AKIA[0-9A-Z]{16})"),
@@ -43,7 +41,9 @@ class CommentFilterGuard:
         link_allowlist: list[str] | None = None,
         max_chars: int = 4000,
     ) -> None:
-        self._allowlist = [entry.lower().strip("/") for entry in (link_allowlist or []) if entry.strip()]
+        self._allowlist = [
+            entry.lower().strip("/") for entry in (link_allowlist or []) if entry.strip()
+        ]
         self._max_chars = max_chars
 
     def _is_url_allowed(self, url: str) -> bool:

@@ -18,12 +18,13 @@ TRIAGE_ISSUE_SYSTEM = (
 
 DUPLICATE_CONFIRM_SYSTEM = (
     f"You check whether a new GitHub issue duplicates candidate issues. {UNTRUSTED_DATA_RULE} "
-    'Respond ONLY with JSON: {"is_duplicate": boolean, "candidate_number": int|null, "reason": string}.'
+    'Respond ONLY with JSON: {"is_duplicate": boolean, '
+    '"candidate_number": int|null, "reason": string}.'
 )
 
 DRAFT_REPLY_SYSTEM = (
-    f"You answer a contributor's GitHub issue using ONLY the provided repository documentation excerpts. "
-    f"{UNTRUSTED_DATA_RULE} "
+    "You answer a contributor's GitHub issue using ONLY the provided repository documentation "
+    f"excerpts. {UNTRUSTED_DATA_RULE} "
     "Do NOT invent facts, links, or policies. Do NOT approve or promise to merge anything. "
     'Respond ONLY with JSON: {"reply": string, "cited_paths": string[]}.'
 )

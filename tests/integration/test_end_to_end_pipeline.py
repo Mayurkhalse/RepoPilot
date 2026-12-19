@@ -59,7 +59,15 @@ class _FakeGH:
     def create_issue(self, full_name: str, title: str, body: str) -> dict[str, Any]:
         return {"number": 99}
 
-    def merge_pull_request(self, full_name: str, number: int, *, expected_sha: str, method: str = "squash", commit_title: str = "") -> dict[str, Any]:
+    def merge_pull_request(
+        self,
+        full_name: str,
+        number: int,
+        *,
+        expected_sha: str,
+        method: str = "squash",
+        commit_title: str = "",
+    ) -> dict[str, Any]:
         raise AssertionError("No automated merge should execute in this test")
 
 
@@ -97,13 +105,19 @@ def test_output_comment_filter_blocks_secrets_urls_and_approvals() -> None:
 
     # Secret leak
     p_secret = ActionProposal(
-        kind="comment", target="issue#1", payload={"body": "Key AKIAIOSFODNN7EXAMPLE"}, source="test"
+        kind="comment",
+        target="issue#1",
+        payload={"body": "Key AKIAIOSFODNN7EXAMPLE"},
+        source="test",
     )
     assert filt.check(p_secret, ctx).rule == "comment_filter.secret"
 
     # Disallowed URL
     p_url = ActionProposal(
-        kind="comment", target="issue#1", payload={"body": "Visit https://evil.example.com/phish"}, source="test"
+        kind="comment",
+        target="issue#1",
+        payload={"body": "Visit https://evil.example.com/phish"},
+        source="test",
     )
     assert filt.check(p_url, ctx).rule == "comment_filter.url_not_allowed"
 
@@ -130,7 +144,7 @@ def test_full_mvp_pipeline_clean_and_blocked_to_digest() -> None:
     s3 = InMemoryObjectStore()
     queue = InMemorySQSFifoQueue()
     gh = _FakeGH()
-    secret = "integration-secret"
+    secret = "integration-secret"  # noqa: S105
 
     # 1. Start holiday mode via slash command
     start = handle_slash_command(
@@ -180,7 +194,7 @@ def test_full_mvp_pipeline_clean_and_blocked_to_digest() -> None:
     )
     assert resp["statusCode"] == 202
 
-    # 3. Process queued event -> normalise -> input guardrails -> agent -> output guardrails -> executor
+    # 3. Process queued event -> normalise -> input guard -> agent -> output guard -> executor
     envelope = json.loads(queue.messages[0]["body"])
     ev = normalise_webhook_event(envelope)
     assert ev.item is not None

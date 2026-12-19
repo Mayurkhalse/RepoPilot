@@ -115,7 +115,8 @@ class RuleBasedClassifier:
         public_api_hits = match_any_paths(facts.files, cls_cfg.public_api_globs)
 
         has_traversal = any(
-            normalise_repo_path(f.filename).startswith("../") or normalise_repo_path(f.filename) == ".."
+            normalise_repo_path(f.filename).startswith("../")
+            or normalise_repo_path(f.filename) == ".."
             for f in facts.files
         )
 
@@ -128,7 +129,9 @@ class RuleBasedClassifier:
             reasons.append(
                 "security_traversal_path" if has_traversal else f"security_paths:{security_hits}"
             )
-        elif public_api_hits and any(f.status in {"removed", "modified", "renamed"} for f in facts.files):
+        elif public_api_hits and any(
+            f.status in {"removed", "modified", "renamed"} for f in facts.files
+        ):
             pr_type = "breaking"
             risk_level = "high"
             reasons.append(f"public_api_changed:{public_api_hits}")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from core.ddb import DynamoDBStore
 from core.errors import RateLimitExceededError
@@ -11,7 +11,7 @@ _HOUR_TTL_SECONDS = 2 * 3600
 
 
 def current_hour_bucket(now: datetime | None = None) -> str:
-    dt = now or datetime.now(timezone.utc)
+    dt = now or datetime.now(UTC)
     return dt.strftime("%Y%m%d%H")
 
 
