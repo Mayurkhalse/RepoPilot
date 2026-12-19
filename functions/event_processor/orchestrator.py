@@ -164,8 +164,7 @@ def _execute_proposals_idempotently(
                 incident_level,
                 installation_id,
             )
-        else:
-            assert deps.gh_write is not None
+        elif deps.gh_write is not None:
             res = execute_proposal(
                 proposal,
                 repo_full_name=repo_full_name,
@@ -178,6 +177,8 @@ def _execute_proposals_idempotently(
                 incident_level=incident_level,
                 notifier=deps.notifier,
             )
+        else:
+            continue
         results.append(res)
     return results
 
