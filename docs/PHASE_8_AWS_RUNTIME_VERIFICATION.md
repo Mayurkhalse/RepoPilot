@@ -141,3 +141,16 @@ Based strictly on configured resources in `infra/template.yaml` (no NAT Gateway,
 ## 17. Overall Production-Readiness Assessment
 
 **NOT production-ready.** Local static analysis (`ruff`, `ruff format`, `mypy`, `validate_infra.py`) and automated tests (**106/106 passed**) are green, and the core security/orchestration wiring is complete in code. Live AWS dev deployment, IAM verification against real ARNs, Bedrock integration, GitHub App webhook/API E2E checks, and live failure/DLQ testing remain **BLOCKED** until AWS CLI, SAM CLI, and dev credentials are available.
+
+---
+
+## 18. Phase 9.1 Follow-Up — Explicit CloudWatch Log Retention & IAM Scoping
+
+*(Historical Phase 8 findings above remain unchanged; this section records the Phase 9.1 hardening completed locally before the first AWS dev deployment.)*
+
+- **Explicit `AWS::Logs::LogGroup` resources:** Declared 9 log groups in `infra/template.yaml` (one per Lambda) using deterministic `FunctionName: !Sub "repopilot-${Stage}-<slug>"`, `LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-<slug>"`, `DependsOn: <Fn>LogGroup`, and `LoggingConfig: { LogGroup: !Ref <Fn>LogGroup }` — preventing indefinite auto-created log retention and avoiding CloudFormation dependency cycles.
+- **Retention policy:** Added `LogRetentionDays` parameter (`Type: Number`, `Default: 14`, restricted to CloudWatch-supported `AllowedValues`). Override for staging/prod via `--parameter-overrides LogRetentionDays=30` (or `90`, etc.).
+- **Scoped logging IAM:** Granted each Lambda only `logs:CreateLogStream` and `logs:PutLogEvents` on `!Sub "${<Fn>LogGroup.Arn}:*"` — no `logs:*` or `arn:aws:logs:*:*:*` wildcards.
+- **Static validator hardening (`scripts/validate_infra.py`):** Enforces explicit log groups for all Lambdas, exact name matching (handling `Ref`, `!Sub`/`Fn::Sub`, `!GetAtt`/`Fn::GetAtt`, and `!Join`/`Fn::Join`), valid CloudWatch retention values, `14`-day dev default, duplicate/orphan detection, and scoped logging permissions. Regression tests added in `tests/unit/test_validate_infra.py`.
+- **Remaining limitation:** `sam validate --lint` and live CloudWatch log-group creation/retention verification remain **BLOCKED** until AWS CLI and SAM CLI are installed. Static validation cannot simulate full CloudFormation transform expansion or runtime log ingestion.
+- **Note on `docs/audit/p1-verification/SEC-008_INFRASTRUCTURE.md`:** Preserved untouched per repository safety rules; Phase 9.1 details are recorded here instead.

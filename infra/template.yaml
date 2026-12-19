@@ -28,6 +28,11 @@ Parameters:
   SesSenderEmail:
     Type: String
     Default: ""
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: CloudWatch Logs retention period in days (default 14 for dev).
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
@@ -160,11 +165,21 @@ Resources:
       Protocol: email
       Endpoint: !Ref AlertEmail
 
+  WebhookIntakeFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-webhook-intake"
+      RetentionInDays: !Ref LogRetentionDays
+
   WebhookIntakeFn:
     Type: AWS::Serverless::Function
+    DependsOn: WebhookIntakeFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-webhook-intake"
       CodeUri: ../
       Handler: functions.webhook_intake.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref WebhookIntakeFnLogGroup
       Events:
         GitHubWebhook:
           Type: HttpApi
@@ -183,13 +198,29 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-webhook-secret*"
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${WebhookIntakeFnLogGroup.Arn}:*"
+
+  EventProcessorFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-event-processor"
+      RetentionInDays: !Ref LogRetentionDays
 
   EventProcessorFn:
     Type: AWS::Serverless::Function
+    DependsOn: EventProcessorFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-event-processor"
       CodeUri: ../
       Handler: functions.event_processor.handler.lambda_handler
       Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref EventProcessorFnLogGroup
       Environment:
         Variables:
           REPOPILOT_AGENT_RUNNER_FN: !Ref AgentRunnerFn
@@ -218,15 +249,31 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${EventProcessorFnLogGroup.Arn}:*"
+
+  AgentRunnerFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-agent-runner"
+      RetentionInDays: !Ref LogRetentionDays
 
   # Security invariant: AgentRunnerFn has ZERO GitHub secrets and ZERO write permissions.
   AgentRunnerFn:
     Type: AWS::Serverless::Function
+    DependsOn: AgentRunnerFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-agent-runner"
       CodeUri: ../
       Handler: functions.agent_runner.handler.lambda_handler
       Timeout: 60
       MemorySize: 512
+      LoggingConfig:
+        LogGroup: !Ref AgentRunnerFnLogGroup
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref RepoPilotTable
@@ -249,12 +296,28 @@ Resources:
                 - HasBedrockGuardrailId
                 - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${BedrockGuardrailId}"
                 - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${AgentRunnerFnLogGroup.Arn}:*"
+
+  ActionExecutorFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-action-executor"
+      RetentionInDays: !Ref LogRetentionDays
 
   ActionExecutorFn:
     Type: AWS::Serverless::Function
+    DependsOn: ActionExecutorFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-action-executor"
       CodeUri: ../
       Handler: functions.action_executor.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref ActionExecutorFnLogGroup
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref RepoPilotTable
@@ -262,12 +325,28 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${ActionExecutorFnLogGroup.Arn}:*"
+
+  SessionControlFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-session-control"
+      RetentionInDays: !Ref LogRetentionDays
 
   SessionControlFn:
     Type: AWS::Serverless::Function
+    DependsOn: SessionControlFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-session-control"
       CodeUri: ../
       Handler: functions.session_control.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref SessionControlFnLogGroup
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref RepoPilotTable
@@ -277,12 +356,28 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${SessionControlFnLogGroup.Arn}:*"
+
+  MergeExecutorFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-merge-executor"
+      RetentionInDays: !Ref LogRetentionDays
 
   MergeExecutorFn:
     Type: AWS::Serverless::Function
+    DependsOn: MergeExecutorFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-merge-executor"
       CodeUri: ../
       Handler: functions.merge_executor.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref MergeExecutorFnLogGroup
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref RepoPilotTable
@@ -290,21 +385,53 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${MergeExecutorFnLogGroup.Arn}:*"
+
+  TimerHandlerFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-timer-handler"
+      RetentionInDays: !Ref LogRetentionDays
 
   TimerHandlerFn:
     Type: AWS::Serverless::Function
+    DependsOn: TimerHandlerFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-timer-handler"
       CodeUri: ../
       Handler: functions.timer_handler.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref TimerHandlerFnLogGroup
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref RepoPilotTable
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${TimerHandlerFnLogGroup.Arn}:*"
+
+  DigestFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-digest"
+      RetentionInDays: !Ref LogRetentionDays
 
   DigestFn:
     Type: AWS::Serverless::Function
+    DependsOn: DigestFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-digest"
       CodeUri: ../
       Handler: functions.digest.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref DigestFnLogGroup
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref RepoPilotTable
@@ -312,12 +439,28 @@ Resources:
             BucketName: !Ref ArtifactsBucket
         - SNSPublishMessagePolicy:
             TopicName: !GetAtt DigestTopic.TopicName
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${DigestFnLogGroup.Arn}:*"
+
+  IncidentManagerFnLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-incident-manager"
+      RetentionInDays: !Ref LogRetentionDays
 
   IncidentManagerFn:
     Type: AWS::Serverless::Function
+    DependsOn: IncidentManagerFnLogGroup
     Properties:
+      FunctionName: !Sub "repopilot-${Stage}-incident-manager"
       CodeUri: ../
       Handler: functions.incident_manager.handler.lambda_handler
+      LoggingConfig:
+        LogGroup: !Ref IncidentManagerFnLogGroup
       Events:
         AlarmsNotification:
           Type: SNS
@@ -326,6 +469,12 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref RepoPilotTable
+        - Statement:
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "${IncidentManagerFnLogGroup.Arn}:*"
 
   DLQNotEmptyAlarm:
     Type: AWS::CloudWatch::Alarm
