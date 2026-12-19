@@ -173,7 +173,6 @@ Resources:
 
   WebhookIntakeFn:
     Type: AWS::Serverless::Function
-    DependsOn: WebhookIntakeFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-webhook-intake"
       CodeUri: ../
@@ -213,7 +212,6 @@ Resources:
 
   EventProcessorFn:
     Type: AWS::Serverless::Function
-    DependsOn: EventProcessorFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-event-processor"
       CodeUri: ../
@@ -265,7 +263,6 @@ Resources:
   # Security invariant: AgentRunnerFn has ZERO GitHub secrets and ZERO write permissions.
   AgentRunnerFn:
     Type: AWS::Serverless::Function
-    DependsOn: AgentRunnerFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-agent-runner"
       CodeUri: ../
@@ -311,7 +308,6 @@ Resources:
 
   ActionExecutorFn:
     Type: AWS::Serverless::Function
-    DependsOn: ActionExecutorFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-action-executor"
       CodeUri: ../
@@ -340,7 +336,6 @@ Resources:
 
   SessionControlFn:
     Type: AWS::Serverless::Function
-    DependsOn: SessionControlFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-session-control"
       CodeUri: ../
@@ -371,7 +366,6 @@ Resources:
 
   MergeExecutorFn:
     Type: AWS::Serverless::Function
-    DependsOn: MergeExecutorFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-merge-executor"
       CodeUri: ../
@@ -400,7 +394,6 @@ Resources:
 
   TimerHandlerFn:
     Type: AWS::Serverless::Function
-    DependsOn: TimerHandlerFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-timer-handler"
       CodeUri: ../
@@ -425,7 +418,6 @@ Resources:
 
   DigestFn:
     Type: AWS::Serverless::Function
-    DependsOn: DigestFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-digest"
       CodeUri: ../
@@ -454,7 +446,6 @@ Resources:
 
   IncidentManagerFn:
     Type: AWS::Serverless::Function
-    DependsOn: IncidentManagerFnLogGroup
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-incident-manager"
       CodeUri: ../
