@@ -1,0 +1,1 @@
+"""Merge executor Lambda package."""

@@ -1,0 +1,1 @@
+"""Timer handler Lambda package."""
