@@ -1,0 +1,132 @@
+version: 1
+
+holiday_mode:
+  back_on: 2027-01-02
+  timezone: Asia/Kolkata
+  digest:
+    github_issue: true
+    email:
+      - maintainer@example.com
+    sns_topic: true
+
+agent:
+  mode: comment_only
+  reply_to_issues: true
+  reply_sources:
+    - readme
+    - docs
+    - closed_issues
+  fallback_reply: "A maintainer will look at this after {back_on}."
+  duplicate_threshold: 0.88
+
+guardrails:
+  input:
+    plugins:
+      - heuristics
+      - ml_classifier
+      - bedrock_guardrails
+    thresholds:
+      trusted: { suspicious: 0.60, blocked: 0.90 }
+      known:   { suspicious: 0.45, blocked: 0.80 }
+      new:     { suspicious: 0.30, blocked: 0.65 }
+    max_field_chars: 20000
+  output:
+    plugins:
+      - comment_filter
+      - action_validator
+    link_allowlist:
+      - github.com/your-org/your-repo
+      - your-org.github.io
+    required_footer: true
+
+pr_classification:
+  docs_globs: ["**/*.md", "docs/**"]
+  security_paths: [".github/workflows/**", "**/auth/**", "**/secrets*", "Dockerfile"]
+  public_api_globs: ["src/api/**"]
+  size:
+    small:  { max_lines: 50,  max_files: 2 }
+    medium: { max_lines: 300, max_files: 10 }
+
+merge_policy:
+  enabled: false
+  method: squash
+  sandbox_ci_if_files_over: 5
+  types:
+    docs:
+      allow: true
+      requires: [ci]
+      veto_window_hours: 2
+    small_fix:
+      allow: true
+      requires: [ci, generated_tests]
+      veto_window_hours: 12
+    medium:
+      allow: false
+      requires: [ci, generated_tests, maintainer_ack]
+      veto_window_hours: 24
+    dependency:
+      allow: false
+    feature:
+      allow: false
+    breaking:
+      allow: false
+    security_sensitive:
+      allow: false
+
+hard_floor:
+  never_merge_paths: [".github/workflows/**", "**/auth/**", "package.json"]
+  never_merge_trust_tiers: [new]
+  never_merge_verdicts: [suspicious, blocked]
+  require_ci_pass: true
+  override:
+    i_understand_the_risk: false
+
+post_merge:
+  watch_minutes: 30
+  on_failure: revert_pr
+  circuit_breaker: true
+
+incident_policy:
+  enabled: true
+  notify_email:
+    - maintainer@example.com
+  reminder_hours: 6
+  max_emails_per_day: 12
+  triggers:
+    dlq_depth: 5
+    processor_error_rate_percent: 20
+    quarantine_per_10_min: 5
+    webhook_events_per_minute: 120
+    github_error_rate_percent: 25
+    sandbox_failures_per_hour: 5
+    budget_degrade_percent: 80
+    budget_halt_percent: 100
+  auto_resume:
+    degraded: true
+    safe_mode: false
+    healthy_minutes: 15
+
+limits:
+  agent_invocations_per_hour: 30
+  comments_per_hour: 20
+  labels_per_hour: 60
+  merges_per_hour: 3
+  sandbox_runs_per_day: 20
+
+sandbox:
+  language: python
+  test_command: auto
+  timeout_minutes: 15
+  cpu: 1024
+  memory: 2048
+
+knowledge:
+  provider: embeddings_index
+  max_docs: 200
+
+plugins:
+  guards: [heuristics, ml_classifier, bedrock_guardrails]
+  classifiers: [rule_based]
+  verifiers: [ci_status, sandbox_ci, generated_tests]
+  output_guards: [comment_filter, action_validator]
+  knowledge: [embeddings_index]

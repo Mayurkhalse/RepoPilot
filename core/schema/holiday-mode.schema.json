@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RepoPilot holiday-mode.yml",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "holiday_mode"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "holiday_mode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["back_on"],
+      "properties": {
+        "back_on": { "type": "string", "minLength": 4 },
+        "timezone": { "type": "string" },
+        "digest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "github_issue": { "type": "boolean" },
+            "email": { "type": "array", "items": { "type": "string" } },
+            "sns_topic": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "agent": { "type": "object" },
+    "guardrails": { "type": "object" },
+    "pr_classification": { "type": "object" },
+    "merge_policy": { "type": "object" },
+    "hard_floor": { "type": "object" },
+    "post_merge": { "type": "object" },
+    "incident_policy": { "type": "object" },
+    "limits": { "type": "object" },
+    "sandbox": { "type": "object" },
+    "knowledge": { "type": "object" },
+    "plugins": { "type": "object" }
+  }
+}

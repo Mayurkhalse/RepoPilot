@@ -1,0 +1,9 @@
+# Code owners protect security-critical paths, policy, guards, infra, and CI workflows.
+/core/policy.py @Mayurkhalse
+/core/config.py @Mayurkhalse
+/core/normalise.py @Mayurkhalse
+/plugins/guards/** @Mayurkhalse
+/plugins/output_guards/** @Mayurkhalse
+/infra/** @Mayurkhalse
+/.github/workflows/** @Mayurkhalse
+/sandbox/** @Mayurkhalse
