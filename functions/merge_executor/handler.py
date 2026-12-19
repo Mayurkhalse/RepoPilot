@@ -73,6 +73,21 @@ def execute_merge(
                     reason=f"persistent veto active (by {vetoed_by})",
                 ),
             )
+        # Mandatory quarantine rescreen gate (P1V-003)
+        pr_record = store.get_item(
+            f"REPO#{job.repo_id}",
+            f"ITEM#pr#{facts.number}",
+            consistent_read=True,
+        )
+        if pr_record is not None and pr_record.get("requires_rescreen") is True:
+            return MergeExecutionResult(
+                merged=False,
+                decision=Decision(
+                    allowed=False,
+                    rule="rescreen_required",
+                    reason="released quarantined PR requires fresh screening before merge",
+                ),
+            )
     if job.status == "vetoed":
         return MergeExecutionResult(
             merged=False,

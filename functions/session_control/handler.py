@@ -212,6 +212,13 @@ def handle_slash_command(
     item_ref = f"{item_type}#{item_number}"
     now_iso = utc_now().isoformat()
     if command == "veto":
+        if item_type != "pr":
+            return CommandResult(
+                handled=False,
+                command=command,
+                message=f"/veto is only valid on pull requests, not {item_type}#{item_number}.",
+                session_id=active_session_id,
+            )
         # 1. Persist idempotent active veto marker for this PR
         store.put_item(
             {
@@ -222,6 +229,20 @@ def handle_slash_command(
                 "head_sha": head_sha or "",
             }
         )
+        # Check if a merge claim is already in flight or completed
+        lock_item = store.get_item(
+            f"ITEM#{repo_id}#PR#{item_number}", "MERGE#LOCK", consistent_read=True
+        )
+        in_flight_warning = ""
+        if lock_item and lock_item.get("status") in {
+            "merging",
+            "merged",
+            "uncertain_external_outcome",
+        }:
+            in_flight_warning = (
+                f" WARNING: merge lock status is '{lock_item['status']}' — "
+                "verify actual PR state on GitHub."
+            )
         # 2. Mark all non-merged MERGEJOB records as vetoed
         jobs = store.query_prefix(f"ITEM#{repo_id}#PR#{item_number}", "MERGEJOB#")
         vetoed_count = 0
@@ -250,7 +271,10 @@ def handle_slash_command(
             EventKind.VETOED,
             actor=sender_login,
             item_ref=item_ref,
-            summary=f"Maintainer vetoed merge for {item_ref} ({vetoed_count} job(s) updated)",
+            summary=(
+                f"Maintainer vetoed merge for {item_ref} "
+                f"({vetoed_count} job(s) updated).{in_flight_warning}"
+            ),
             decision="vetoed",
         )
         _record_event(
@@ -264,7 +288,7 @@ def handle_slash_command(
         return CommandResult(
             handled=True,
             command=command,
-            message=f"Veto recorded for {item_ref}.",
+            message=f"Veto recorded for {item_ref}.{in_flight_warning}",
             session_id=active_session_id,
         )
 
