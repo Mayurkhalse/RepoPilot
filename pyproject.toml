@@ -72,11 +72,28 @@ include = ["core*", "agent*", "plugins*", "functions*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-ra --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers -m 'not live and not aws'"
 markers = [
     "unit: fast isolated unit tests",
     "security: security and threat-model regression tests",
     "integration: cross-component integration tests",
+    "slow: slower tests excluded from quick local runs",
+    "aws: tests requiring AWS/LocalStack services",
+    "live: tests requiring live GitHub App or Bedrock credentials",
+]
+
+[tool.coverage.run]
+branch = false
+source = ["core", "agent", "plugins", "functions"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "\\.\\.\\.",
 ]
 
 [tool.ruff]
