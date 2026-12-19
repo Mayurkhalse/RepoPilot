@@ -110,17 +110,54 @@ def detect_duplicate(state: AgentState, deps: AgentDependencies) -> AgentState:
         return state
 
     threshold = float(state.get("duplicate_threshold", 0.88))
-    digest = text_sha256(plain_text)
+    canonical_text = " ".join(plain_text.split())
+    digest = text_sha256(canonical_text)
+    expected_model_id = str(deps.bedrock.embedding_model_id or "").strip()
 
     try:
-        current_vec = deps.bedrock.embed(plain_text)
+        # Reuse cached embedding ONLY when model_id AND text_hash match exactly
+        pk, sk = embedding_key(repo.repo_id, item.number)
+        cached_row = deps.store.get_item(pk, sk)
+        current_vec: list[float] | None = None
+        reused_cache = False
+        if (
+            cached_row
+            and expected_model_id
+            and cached_row.get("model_id") == expected_model_id
+            and cached_row.get("text_hash") == digest
+            and cached_row.get("vector")
+        ):
+            try:
+                current_vec = unpack_float32_vector(bytes(cached_row["vector"]))
+                reused_cache = True
+            except (TypeError, ValueError):
+                current_vec = None
+
+        if current_vec is None:
+            current_vec = deps.bedrock.embed(canonical_text)
+
         existing = deps.store.query_prefix(f"REPO#{repo.repo_id}", "EMB#ISSUE#")
         candidates: list[DuplicateCandidate] = []
         for row in existing:
-            other_num = int(row.get("issue_number", 0))
-            if other_num == item.number or not row.get("vector"):
+            try:
+                other_num = int(row.get("issue_number", 0))
+            except (TypeError, ValueError):
                 continue
-            other_vec = unpack_float32_vector(bytes(row["vector"]))
+            if other_num == item.number or other_num <= 0:
+                continue
+            # Reject rows missing metadata or produced by a different embedding model
+            row_model = str(row.get("model_id") or "").strip()
+            row_hash = str(row.get("text_hash") or "").strip()
+            if not row_model or not row_hash or row_model != expected_model_id:
+                continue
+            if not row.get("vector"):
+                continue
+            try:
+                other_vec = unpack_float32_vector(bytes(row["vector"]))
+            except (TypeError, ValueError):
+                continue
+            if len(other_vec) != len(current_vec):
+                continue
             sim = cosine_similarity(current_vec, other_vec)
             if sim >= threshold:
                 candidates.append(
@@ -149,19 +186,19 @@ def detect_duplicate(state: AgentState, deps: AgentDependencies) -> AgentState:
 
         state["duplicate_candidates"] = candidates
 
-        # Persist embedding with model_id and text_hash
-        pk, sk = embedding_key(repo.repo_id, item.number)
-        deps.store.put_item(
-            {
-                "PK": pk,
-                "SK": sk,
-                "issue_number": item.number,
-                "title": screened.get("title", ""),
-                "vector": pack_float32_vector(current_vec),
-                "text_hash": digest,
-                "model_id": deps.bedrock.embedding_model_id,
-            }
-        )
+        # Persist embedding with model_id and text_hash when freshly computed
+        if not reused_cache:
+            deps.store.put_item(
+                {
+                    "PK": pk,
+                    "SK": sk,
+                    "issue_number": item.number,
+                    "title": screened.get("title", ""),
+                    "vector": pack_float32_vector(current_vec),
+                    "text_hash": digest,
+                    "model_id": expected_model_id,
+                }
+            )
     except Exception as exc:  # noqa: BLE001
         state["error"] = f"detect_duplicate:{type(exc).__name__}"
     return state
