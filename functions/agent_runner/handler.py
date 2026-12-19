@@ -94,8 +94,9 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
         else str(getattr(repo_obj, "repo_id", ""))
     )
     if repo_id:
-        active_rec = store.get_item(f"REPO#{repo_id}", "INCIDENT#ACTIVE", consistent_read=True)
-        active_level = int(active_rec.get("level", 0)) if active_rec else 0
+        from functions.event_processor.handler import get_active_incident_level
+
+        active_level = get_active_incident_level(store, repo_id)
         incident_level = max(incident_level, active_level)
     proposals, retrieved_paths = run_agent_with_context(
         raw_state,  # type: ignore[arg-type]

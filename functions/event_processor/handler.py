@@ -106,13 +106,31 @@ def normalise_webhook_event(envelope: dict[str, Any]) -> NormalizedWebhookEvent:
     )
 
 
-def get_active_incident_level(store: DynamoDBStore, repo_id: str) -> int:
-    """Strongly consistent read of the repo's active incident operating level."""
-    pk, sk = active_incident_key(repo_id)
-    rec = store.get_item(pk, sk, consistent_read=True)
-    if not rec:
+def _parse_incident_level(record: dict[str, Any] | None) -> int:
+    """Parse an INCIDENT#ACTIVE record, failing closed to safe mode (2) if malformed."""
+    if not record:
         return 0
-    return int(rec.get("level", 0))
+    raw = record.get("level")
+    if raw is None:
+        return 2
+    try:
+        level = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    if level < 0 or level > 3:
+        return 2
+    return level
+
+
+def get_active_incident_level(store: DynamoDBStore, repo_id: str) -> int:
+    """Strongly consistent read of `max(repo_level, global_level)` incident state."""
+    pk, sk = active_incident_key(repo_id)
+    repo_level = _parse_incident_level(store.get_item(pk, sk, consistent_read=True))
+    if repo_id == "global":
+        return repo_level
+    g_pk, g_sk = active_incident_key("global")
+    global_level = _parse_incident_level(store.get_item(g_pk, g_sk, consistent_read=True))
+    return max(repo_level, global_level)
 
 
 def log_activity(
