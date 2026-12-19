@@ -19,7 +19,13 @@ from typing import Any
 from agent.nodes.workflow_nodes import AgentDependencies
 from agent.state import AgentState
 from core.config import Config
-from core.ddb import DynamoDBStore, item_key, verification_key
+from core.ddb import (
+    DynamoDBStore,
+    item_key,
+    persist_installation_binding,
+    revoke_installation_binding,
+    verification_key,
+)
 from core.errors import AuthorizationError
 from core.github_client import GitHubReadClient, GitHubWriteClient
 from core.ids import reset_correlation_id, set_correlation_id
@@ -308,6 +314,86 @@ def _handle_push_event(
     )
 
 
+def _handle_installation_event(
+    envelope: dict[str, Any],
+    deps: OrchestratorDependencies,
+) -> OrchestrationResult:
+    """Persist or revoke `REPO#{repo_id} / META` bindings from GitHub installation events."""
+    delivery_id = str(envelope.get("delivery_id") or "")
+    event_name = str(envelope.get("event_name") or "")
+    payload = envelope.get("payload") or {}
+    action = str(payload.get("action") or "").lower()
+    inst = payload.get("installation") or {}
+    raw_inst_id = inst.get("id")
+    if isinstance(raw_inst_id, bool) or raw_inst_id is None:
+        return OrchestrationResult(
+            handled=False,
+            route="installation",
+            delivery_id=delivery_id,
+            reason="missing or invalid installation.id",
+        )
+    try:
+        installation_id = int(raw_inst_id)
+    except (TypeError, ValueError):
+        return OrchestrationResult(
+            handled=False,
+            route="installation",
+            delivery_id=delivery_id,
+            reason="malformed installation.id",
+        )
+    if installation_id <= 0:
+        return OrchestrationResult(
+            handled=False,
+            route="installation",
+            delivery_id=delivery_id,
+            reason="installation.id must be positive",
+        )
+
+    event_ts = int(payload.get("event_ts") or 0)
+    added_repos: list[Any] = []
+    removed_repos: list[Any] = []
+    if event_name == "installation":
+        if action in {"created", "unsuspend"}:
+            added_repos = list(payload.get("repositories") or [])
+        elif action in {"deleted", "suspend"}:
+            removed_repos = list(payload.get("repositories") or [])
+    elif event_name == "installation_repositories":
+        added_repos = list(payload.get("repositories_added") or [])
+        removed_repos = list(payload.get("repositories_removed") or [])
+
+    bound = 0
+    for repo_row in added_repos:
+        if not isinstance(repo_row, dict) or not repo_row.get("id"):
+            continue
+        if persist_installation_binding(
+            deps.store,
+            repo_id=str(repo_row["id"]),
+            full_name=str(repo_row.get("full_name") or ""),
+            installation_id=installation_id,
+            default_branch=str(repo_row.get("default_branch") or "main"),
+            event_ts=event_ts,
+        ):
+            bound += 1
+
+    revoked = 0
+    for repo_row in removed_repos:
+        if not isinstance(repo_row, dict) or not repo_row.get("id"):
+            continue
+        if revoke_installation_binding(
+            deps.store,
+            repo_id=str(repo_row["id"]),
+            installation_id=installation_id,
+        ):
+            revoked += 1
+
+    return OrchestrationResult(
+        handled=True,
+        route="installation",
+        delivery_id=delivery_id,
+        reason=f"{event_name}:{action} bound={bound} revoked={revoked}",
+    )
+
+
 def process_event_envelope(
     envelope: dict[str, Any],
     deps: OrchestratorDependencies,
@@ -322,13 +408,8 @@ def process_event_envelope(
     token = set_correlation_id(delivery_id)
     try:
         ev = normalise_webhook_event(envelope)
-        if ev.event_name == "installation":
-            return OrchestrationResult(
-                handled=True,
-                route="installation",
-                delivery_id=delivery_id,
-                reason=f"installation action={ev.action}",
-            )
+        if ev.event_name in {"installation", "installation_repositories"}:
+            return _handle_installation_event(envelope, deps)
 
         if not ev.repo.repo_id:
             return OrchestrationResult(

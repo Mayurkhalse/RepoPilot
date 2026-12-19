@@ -250,6 +250,8 @@ def verify_repo_installation_binding(
 
     if not repo_id or not str(repo_id).strip():
         raise AuthorizationError("Missing repo_id for installation binding check")
+    if isinstance(installation_id, bool) or not isinstance(installation_id, int):
+        raise AuthorizationError("Invalid installation_id type for installation binding check")
     if installation_id <= 0:
         raise AuthorizationError("Invalid installation_id for installation binding check")
 
@@ -260,7 +262,7 @@ def verify_repo_installation_binding(
             f"Repository metadata not found for repo_id='{repo_id}' (fail closed)"
         )
     stored_raw = meta.get("installation_id")
-    if stored_raw is None or str(stored_raw).strip() == "":
+    if isinstance(stored_raw, bool) or stored_raw is None or str(stored_raw).strip() == "":
         raise AuthorizationError(
             f"Repository metadata missing installation_id for repo_id='{repo_id}'"
         )
@@ -270,5 +272,66 @@ def verify_repo_installation_binding(
         raise AuthorizationError(
             f"Malformed stored installation_id for repo_id='{repo_id}'"
         ) from exc
-    if stored_id != int(installation_id):
+    if stored_id != installation_id:
         raise AuthorizationError(f"Installation ID mismatch for repo_id='{repo_id}' (fail closed)")
+
+
+def persist_installation_binding(
+    store: DynamoDBStore,
+    *,
+    repo_id: str,
+    full_name: str,
+    installation_id: int,
+    default_branch: str = "main",
+    event_ts: int = 0,
+) -> bool:
+    """Persist or update `REPO#{repo_id} / META` ignoring stale out-of-order events."""
+    if not repo_id or not str(repo_id).strip():
+        return False
+    if isinstance(installation_id, bool) or installation_id <= 0:
+        return False
+    pk, sk = repo_meta_key(str(repo_id))
+    existing = store.get_item(pk, sk, consistent_read=True)
+    if existing and event_ts > 0:
+        prev_ts = int(existing.get("installation_event_ts") or 0)
+        if event_ts < prev_ts:
+            return False
+    store.put_item(
+        {
+            "PK": pk,
+            "SK": sk,
+            "repo_id": str(repo_id),
+            "full_name": full_name,
+            "installation_id": int(installation_id),
+            "default_branch": default_branch or "main",
+            "status": "active",
+            "installation_event_ts": event_ts,
+        }
+    )
+    return True
+
+
+def revoke_installation_binding(
+    store: DynamoDBStore,
+    *,
+    repo_id: str,
+    installation_id: int,
+) -> bool:
+    """Delete `REPO#{repo_id} / META` only if owned by the given `installation_id`."""
+    if not repo_id or isinstance(installation_id, bool) or installation_id <= 0:
+        return False
+    pk, sk = repo_meta_key(str(repo_id))
+    existing = store.get_item(pk, sk, consistent_read=True)
+    if existing is None:
+        return False
+    stored_raw = existing.get("installation_id")
+    if isinstance(stored_raw, bool) or stored_raw is None:
+        return False
+    try:
+        stored_id = int(stored_raw)
+    except (TypeError, ValueError):
+        return False
+    if stored_id != int(installation_id):
+        return False
+    store.delete_item(pk, sk)
+    return True

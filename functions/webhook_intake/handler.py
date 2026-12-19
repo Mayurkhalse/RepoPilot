@@ -37,6 +37,7 @@ SUPPORTED_EVENTS = frozenset(
         "workflow_run",
         "push",
         "installation",
+        "installation_repositories",
     }
 )
 
@@ -158,7 +159,7 @@ def _extract_raw_body(event: dict[str, Any]) -> bytes:
 
 
 def _is_session_control_event(event_name: str, payload: dict[str, Any]) -> bool:
-    if event_name == "installation":
+    if event_name in {"installation", "installation_repositories"}:
         return True
     if event_name != "issue_comment":
         return False
@@ -244,7 +245,7 @@ def handle_webhook(
         # 5. Identify repo & check active holiday session
         repo_obj = payload.get("repository") or {}
         repo_id = str(repo_obj.get("id") or "")
-        if not repo_id and event_name != "installation":
+        if not repo_id and event_name not in {"installation", "installation_repositories"}:
             return _response(400, {"error": "missing_repository_id"})
 
         is_control = _is_session_control_event(event_name, payload)
