@@ -263,8 +263,11 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     from agent.nodes.workflow_nodes import AgentDependencies
     from core.config import Config, HolidayModeConfig, RuntimeSettings
     from core.ddb import BotoDynamoDBStore
-    from core.ids import reset_correlation_id, set_correlation_id
+    from core.errors import ExternalServiceError
+    from core.ids import get_correlation_id, reset_correlation_id, set_correlation_id
+    from core.lambda_invoke import invoke_json_lambda
     from core.logging import get_logger, log_event
+    from core.models import ActionProposal, ActionResult, ItemContext
     from core.s3 import BotoS3Store
     from functions.event_processor.orchestrator import (
         OrchestratorDependencies,
@@ -288,8 +291,99 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         endpoint_url=settings.aws_endpoint_url,
     )
     # Least-privilege boundary (P1V-005): EventProcessorFn holds NO Bedrock or
-    # GitHub write credentials; agent inference belongs strictly in AgentRunnerFn.
+    # GitHub write credentials; it delegates strictly over least-privilege Lambda invokes.
     config = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
+
+    def _serialize_state(state: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in dict(state).items():
+            if hasattr(value, "model_dump"):
+                out[key] = value.model_dump(mode="json")
+            elif isinstance(value, list):
+                out[key] = [
+                    item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+                    for item in value
+                ]
+            else:
+                out[key] = value
+        return out
+
+    def _make_agent_invoker(fn_name: str) -> Any:
+        def _invoke(
+            state: Any, verdict: str, incident_level: int
+        ) -> tuple[list[ActionProposal], list[str]]:
+            resp = invoke_json_lambda(
+                fn_name,
+                {
+                    "verdict": verdict,
+                    "incident_level": incident_level,
+                    "state": _serialize_state(state),
+                    "correlation_id": get_correlation_id(),
+                },
+                region_name=settings.aws_region,
+                endpoint_url=settings.aws_endpoint_url,
+            )
+            if not resp.get("ok"):
+                raise ExternalServiceError(
+                    f"AgentRunnerFn returned error: {resp.get('error') or 'unknown'}"
+                )
+            raw_proposals = resp.get("proposals")
+            if not isinstance(raw_proposals, list):
+                raise ExternalServiceError("AgentRunnerFn response missing proposals list")
+            proposals = [ActionProposal.model_validate(p) for p in raw_proposals]
+            raw_paths = resp.get("retrieved_paths") or []
+            retrieved_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
+            return proposals, retrieved_paths
+
+        return _invoke
+
+    def _make_action_invoker(fn_name: str) -> Any:
+        def _invoke(
+            proposal: ActionProposal,
+            repo_full_name: str,
+            session_id: str,
+            ctx: ItemContext,
+            incident_level: int,
+            installation_id: int,
+        ) -> ActionResult:
+            resp = invoke_json_lambda(
+                fn_name,
+                {
+                    "proposal": proposal.model_dump(mode="json"),
+                    "ctx": ctx.model_dump(mode="json"),
+                    "repo_full_name": repo_full_name,
+                    "session_id": session_id,
+                    "installation_id": installation_id,
+                    "incident_level": incident_level,
+                    "correlation_id": get_correlation_id(),
+                },
+                region_name=settings.aws_region,
+                endpoint_url=settings.aws_endpoint_url,
+            )
+            if resp.get("ok") is False:
+                return ActionResult(
+                    allowed=False,
+                    executed=False,
+                    kind=proposal.kind,
+                    target=proposal.target,
+                    rule=str(resp.get("error") or "lambda_rejected"),
+                    reason=str(resp.get("message") or resp.get("error") or "action rejected"),
+                )
+            return ActionResult.model_validate(resp)
+
+        return _invoke
+
+    def _make_session_invoker(fn_name: str) -> Any:
+        def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+            return invoke_json_lambda(
+                fn_name,
+                payload,
+                region_name=settings.aws_region,
+                endpoint_url=settings.aws_endpoint_url,
+            )
+
+        return _invoke
+
     deps = OrchestratorDependencies(
         config=config,
         store=store,
@@ -306,6 +400,15 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             ActionValidatorGuard(),
         ],
         agent_deps=AgentDependencies(bedrock=None, store=store),
+        agent_invoker=_make_agent_invoker(settings.agent_runner_fn)
+        if settings.agent_runner_fn
+        else None,
+        action_invoker=_make_action_invoker(settings.action_executor_fn)
+        if settings.action_executor_fn
+        else None,
+        session_invoker=_make_session_invoker(settings.session_control_fn)
+        if settings.session_control_fn
+        else None,
     )
 
     records = event.get("Records")

@@ -78,6 +78,13 @@ class OrchestratorDependencies:
     notifier: Callable[[str, str], None] | None = None
     classifier: RuleBasedClassifier = field(default_factory=RuleBasedClassifier)
     ci_verifier: CIStatusVerifier = field(default_factory=CIStatusVerifier)
+    agent_invoker: (
+        Callable[[AgentState, str, int], tuple[list[ActionProposal], list[str]]] | None
+    ) = None
+    action_invoker: (
+        Callable[[ActionProposal, str, str, ItemContext, int, int], ActionResult] | None
+    ) = None
+    session_invoker: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 @dataclass
@@ -129,9 +136,10 @@ def _execute_proposals_idempotently(
     ctx: ItemContext,
     deps: OrchestratorDependencies,
     incident_level: int,
+    installation_id: int = 0,
 ) -> list[ActionResult]:
     results: list[ActionResult] = []
-    if deps.gh_write is None:
+    if deps.gh_write is None and deps.action_invoker is None:
         return results
     for proposal in proposals:
         if not _claim_action_idempotency(deps.store, delivery_id, proposal):
@@ -146,18 +154,29 @@ def _execute_proposals_idempotently(
                 )
             )
             continue
-        res = execute_proposal(
-            proposal,
-            repo_full_name=repo_full_name,
-            session_id=session_id,
-            ctx=ctx,
-            config=deps.config,
-            output_guards=deps.output_guards,
-            store=deps.store,
-            gh_write=deps.gh_write,
-            incident_level=incident_level,
-            notifier=deps.notifier,
-        )
+        if deps.action_invoker is not None:
+            res = deps.action_invoker(
+                proposal,
+                repo_full_name,
+                session_id,
+                ctx,
+                incident_level,
+                installation_id,
+            )
+        else:
+            assert deps.gh_write is not None
+            res = execute_proposal(
+                proposal,
+                repo_full_name=repo_full_name,
+                session_id=session_id,
+                ctx=ctx,
+                config=deps.config,
+                output_guards=deps.output_guards,
+                store=deps.store,
+                gh_write=deps.gh_write,
+                incident_level=incident_level,
+                notifier=deps.notifier,
+            )
         results.append(res)
     return results
 
@@ -174,6 +193,7 @@ def _quarantine_item(
     reasons: list[str],
     deps: OrchestratorDependencies,
     incident_level: int,
+    installation_id: int = 0,
 ) -> list[ActionResult]:
     log_activity(
         deps.store,
@@ -216,6 +236,7 @@ def _quarantine_item(
         ctx=ctx,
         deps=deps,
         incident_level=incident_level,
+        installation_id=installation_id,
     )
 
 
@@ -427,6 +448,34 @@ def process_event_envelope(
             and parse_slash_command(ev.comment_body) is not None
             and ev.item is not None
         ):
+            if deps.session_invoker is not None:
+                resp = deps.session_invoker(
+                    {
+                        "repo_id": ev.repo.repo_id,
+                        "repo_full_name": ev.repo.full_name,
+                        "installation_id": ev.repo.installation_id,
+                        "sender_login": ev.sender_login,
+                        "comment_body": ev.comment_body,
+                        "item_number": ev.item.number,
+                        "item_type": ev.item.item_type,
+                        "head_sha": ev.item.head_sha,
+                        "back_on": deps.config.holiday_mode.back_on,
+                        "correlation_id": delivery_id,
+                    }
+                )
+                if not resp.get("ok"):
+                    return OrchestrationResult(
+                        handled=False,
+                        route="session_control_denied",
+                        delivery_id=delivery_id,
+                        reason=str(resp.get("message") or resp.get("error") or "denied"),
+                    )
+                return OrchestrationResult(
+                    handled=bool(resp.get("handled")),
+                    route="session_control",
+                    delivery_id=delivery_id,
+                    reason=str(resp.get("message") or ""),
+                )
             if deps.gh_read is None:
                 return OrchestrationResult(
                     handled=False,
@@ -552,6 +601,7 @@ def process_event_envelope(
                 reasons=verdict.reasons,
                 deps=deps,
                 incident_level=incident_level,
+                installation_id=ev.repo.installation_id,
             )
             return OrchestrationResult(
                 handled=True,
@@ -574,12 +624,17 @@ def process_event_envelope(
                 "reply_allowed": deps.config.agent.reply_to_issues,
                 "duplicate_threshold": deps.config.agent.duplicate_threshold,
             }
-            proposals, retrieved_paths = run_agent_with_context(
-                state,
-                verdict=verdict.verdict,
-                incident_level=incident_level,
-                deps=deps.agent_deps,
-            )
+            if deps.agent_invoker is not None:
+                proposals, retrieved_paths = deps.agent_invoker(
+                    state, verdict.verdict, incident_level
+                )
+            else:
+                proposals, retrieved_paths = run_agent_with_context(
+                    state,
+                    verdict=verdict.verdict,
+                    incident_level=incident_level,
+                    deps=deps.agent_deps,
+                )
             fallback_text = deps.config.agent.fallback_reply.format(
                 back_on=deps.config.holiday_mode.back_on
             )
@@ -608,6 +663,7 @@ def process_event_envelope(
                 ctx=ctx,
                 deps=deps,
                 incident_level=incident_level,
+                installation_id=ev.repo.installation_id,
             )
             return OrchestrationResult(
                 handled=True,
@@ -676,12 +732,15 @@ def process_event_envelope(
                 "classification": cls,
                 "back_on": deps.config.holiday_mode.back_on,
             }
-            proposals = run_agent(
-                pr_state,
-                verdict=verdict.verdict,
-                incident_level=incident_level,
-                deps=deps.agent_deps,
-            )
+            if deps.agent_invoker is not None:
+                proposals, _ = deps.agent_invoker(pr_state, verdict.verdict, incident_level)
+            else:
+                proposals = run_agent(
+                    pr_state,
+                    verdict=verdict.verdict,
+                    incident_level=incident_level,
+                    deps=deps.agent_deps,
+                )
             ctx = ItemContext(
                 repo_id=ev.repo.repo_id,
                 item_type="pr",
@@ -701,6 +760,7 @@ def process_event_envelope(
                 ctx=ctx,
                 deps=deps,
                 incident_level=incident_level,
+                installation_id=ev.repo.installation_id,
             )
             return OrchestrationResult(
                 handled=True,
