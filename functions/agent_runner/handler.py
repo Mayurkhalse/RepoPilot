@@ -86,18 +86,22 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
         region_name=settings.aws_region,
         endpoint_url=settings.aws_endpoint_url,
     )
-    # Strongly consistent incident check (P1V-008): never trust caller incident_level alone
+    # Strongly consistent incident check (P1V-008 + global bypass fix):
+    # Always check global incident level; reject missing/malformed repo_id fail-closed.
+    from functions.event_processor.handler import get_active_incident_level
+
     repo_obj = raw_state.get("repo")
     repo_id = (
-        str(repo_obj.get("repo_id") or "")
+        str(repo_obj.get("repo_id") or "").strip()
         if isinstance(repo_obj, dict)
-        else str(getattr(repo_obj, "repo_id", ""))
+        else str(getattr(repo_obj, "repo_id", "")).strip()
     )
-    if repo_id:
-        from functions.event_processor.handler import get_active_incident_level
-
-        active_level = get_active_incident_level(store, repo_id)
-        incident_level = max(incident_level, active_level)
+    global_level = get_active_incident_level(store, "global")
+    incident_level = max(incident_level, global_level)
+    if not repo_id:
+        return {"ok": False, "error": "missing_repo_id", "incident_level": incident_level}
+    active_level = get_active_incident_level(store, repo_id)
+    incident_level = max(incident_level, active_level)
     proposals, retrieved_paths = run_agent_with_context(
         raw_state,  # type: ignore[arg-type]
         verdict=verdict,  # type: ignore[arg-type]
