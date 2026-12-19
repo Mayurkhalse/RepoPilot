@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -45,6 +47,27 @@ class GitHubWriteClient(GitHubReadClient, Protocol):
         method: str = "squash",
         commit_title: str = "",
     ) -> dict[str, Any]: ...
+
+
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"', re.IGNORECASE)
+_PR_FILES_PER_PAGE = 100
+_PR_FILES_MAX_PAGES = 30  # GitHub hard cap: 3,000 files per PR
+
+
+def _parse_next_link(link_header: str | None) -> str | None:
+    """Extract the `rel="next"` URL from a GitHub Link header, rejecting malformed values."""
+    if not link_header or not link_header.strip():
+        return None
+    if 'rel="next"' not in link_header.lower():
+        return None
+    match = _NEXT_LINK_RE.search(link_header)
+    if not match:
+        raise ExternalServiceError("Malformed GitHub Link header for rel='next'")
+    next_url = match.group(1).strip()
+    parsed = urlparse(next_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ExternalServiceError(f"Invalid pagination URL in Link header: {next_url}")
+    return next_url
 
 
 def _b64url(data: bytes) -> str:
@@ -90,32 +113,93 @@ class GitHubRESTClient:
             },
         )
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    def _request_response(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         try:
             resp = self._client.request(method, path, **kwargs)
+            if resp.status_code in {403, 429} and (
+                resp.status_code == 429 or resp.headers.get("x-ratelimit-remaining") == "0"
+            ):
+                raise ExternalServiceError(
+                    f"GitHub API rate limit hit on {method} {path} (HTTP {resp.status_code})"
+                )
             resp.raise_for_status()
-            if resp.status_code == 204 or not resp.content:
-                return {}
-            return resp.json()
+            return resp
+        except ExternalServiceError:
+            raise
         except httpx.HTTPError as exc:
             raise ExternalServiceError(f"GitHub API {method} {path} failed: {exc}") from exc
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        resp = self._request_response(method, path, **kwargs)
+        if resp.status_code == 204 or not resp.content:
+            return {}
+        return resp.json()
 
     def get_issue(self, full_name: str, number: int) -> dict[str, Any]:
         return dict(self._request("GET", f"/repos/{full_name}/issues/{number}"))
 
-    def get_pr_files(self, full_name: str, number: int) -> list[FileChange]:
-        data = self._request("GET", f"/repos/{full_name}/pulls/{number}/files")
+    def get_pr_files(
+        self,
+        full_name: str,
+        number: int,
+        *,
+        per_page: int = _PR_FILES_PER_PAGE,
+        max_pages: int = _PR_FILES_MAX_PAGES,
+    ) -> list[FileChange]:
+        """Fetch every PR file across all GitHub API pages (fail closed on errors/caps)."""
+        bounded_per_page = max(1, min(100, int(per_page)))
+        bounded_max_pages = max(1, int(max_pages))
         files: list[FileChange] = []
-        for entry in data:
-            files.append(
-                FileChange(
-                    filename=entry["filename"],
-                    status=entry.get("status", "modified"),
-                    additions=int(entry.get("additions", 0)),
-                    deletions=int(entry.get("deletions", 0)),
-                    previous_filename=entry.get("previous_filename"),
+        seen_urls: set[str] = set()
+        next_url: str | None = f"/repos/{full_name}/pulls/{number}/files"
+        params: dict[str, Any] | None = {"per_page": bounded_per_page, "page": 1}
+
+        for page_num in range(1, bounded_max_pages + 1):
+            if next_url is None:
+                break
+            req_key = f"{next_url}|{params}" if params else next_url
+            if req_key in seen_urls:
+                raise ExternalServiceError("Pagination loop detected while fetching PR files")
+            seen_urls.add(req_key)
+
+            resp = self._request_response("GET", next_url, params=params)
+            data = resp.json()
+            if not isinstance(data, list):
+                raise ExternalServiceError(
+                    f"Unexpected non-list response for PR files page {page_num}"
                 )
-            )
+            for entry in data:
+                if not isinstance(entry, dict) or "filename" not in entry:
+                    raise ExternalServiceError(f"Malformed PR file entry on page {page_num}")
+                files.append(
+                    FileChange(
+                        filename=str(entry["filename"]),
+                        status=entry.get("status", "modified"),
+                        additions=int(entry.get("additions", 0)),
+                        deletions=int(entry.get("deletions", 0)),
+                        previous_filename=entry.get("previous_filename"),
+                    )
+                )
+
+            link_header = resp.headers.get("Link") or resp.headers.get("link")
+            parsed_next = _parse_next_link(link_header)
+            if parsed_next:
+                next_url = parsed_next
+                params = None
+            elif len(data) == bounded_per_page:
+                next_url = f"/repos/{full_name}/pulls/{number}/files"
+                params = {"per_page": bounded_per_page, "page": page_num + 1}
+            else:
+                next_url = None
+                break
+        else:
+            if next_url is not None:
+                raise ExternalServiceError(
+                    f"PR #{number} exceeded pagination cap ({bounded_max_pages} pages); "
+                    "failing closed"
+                )
+
+        files.sort(key=lambda fc: (fc.filename, fc.previous_filename or ""))
         return files
 
     def get_user_permission(self, full_name: str, username: str) -> str:
