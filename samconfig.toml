@@ -1,0 +1,30 @@
+version = 0.1
+
+[dev.global.parameters]
+stack_name = "repopilot-dev"
+region = "us-east-1"
+profile = "repopilot-dev"
+
+[dev.build.parameters]
+cached = true
+parallel = true
+template_file = "infra/template.yaml"
+
+[dev.validate.parameters]
+lint = true
+template_file = "infra/template.yaml"
+
+[dev.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+fail_on_empty_changeset = false
+s3_prefix = "repopilot-dev"
+parameter_overrides = [
+    "Stage=dev",
+    "LogRetentionDays=14",
+]
+tags = [
+    "Project=RepoPilot",
+    "Environment=dev",
+]
