@@ -26,6 +26,15 @@ class MergeExecutionResult:
     uncertain_outcome: bool = False
 
 
+def _release_lock_safely(store: DynamoDBStore, lock_pk: str, lock_sk: str) -> tuple[bool, str]:
+    """Attempt to delete a pre-GitHub merge lock without masking the original error."""
+    try:
+        store.delete_item(lock_pk, lock_sk)
+    except Exception as exc:  # noqa: BLE001 - report release failure explicitly
+        return False, f"lock release failed ({type(exc).__name__}); reconciliation required"
+    return True, "lock released"
+
+
 def _merge_lock_key(repo_id: str, pr_number: int) -> tuple[str, str]:
     return f"ITEM#{repo_id}#PR#{pr_number}", "MERGE#LOCK"
 
@@ -187,23 +196,25 @@ def execute_merge(
             consistent_read=True,
         )
     except Exception as exc:  # noqa: BLE001 - release lock before external call and fail closed
-        store.delete_item(lock_pk, lock_sk)
+        released, release_note = _release_lock_safely(store, lock_pk, lock_sk)
         return MergeExecutionResult(
             merged=False,
+            uncertain_outcome=not released,
             decision=Decision(
                 allowed=False,
                 rule="store_read_failed",
-                reason=f"post-lock veto check failed ({type(exc).__name__}); lock released",
+                reason=f"post-lock veto check failed ({type(exc).__name__}); {release_note}",
             ),
         )
     if post_lock_veto is not None:
-        store.delete_item(lock_pk, lock_sk)
+        released, release_note = _release_lock_safely(store, lock_pk, lock_sk)
         return MergeExecutionResult(
             merged=False,
+            uncertain_outcome=not released,
             decision=Decision(
                 allowed=False,
                 rule="vetoed",
-                reason="veto arrived before external merge call; lock released",
+                reason=f"veto arrived before external merge call; {release_note}",
             ),
         )
 
