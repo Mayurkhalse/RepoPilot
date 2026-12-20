@@ -9,10 +9,14 @@ Parameters:
     AllowedValues: [dev, staging, prod]
   BedrockModelId:
     Type: String
-    Default: ""
+    MinLength: 1
+    AllowedPattern: "^[a-zA-Z0-9._:-]+$"
+    Description: Required Bedrock Converse chat model ID (e.g. amazon.nova-pro-v1:0).
   EmbeddingModelId:
     Type: String
-    Default: ""
+    MinLength: 1
+    AllowedPattern: "^[a-zA-Z0-9._:-]+$"
+    Description: Required Bedrock Titan embedding model ID (e.g. amazon.titan-embed-text-v2:0).
   BedrockGuardrailId:
     Type: String
     Default: ""
@@ -21,7 +25,8 @@ Parameters:
     Default: "DRAFT"
   GitHubAppId:
     Type: String
-    Default: ""
+    MinLength: 1
+    AllowedPattern: "^[0-9]+$"
   AlertEmail:
     Type: String
     Default: ""
@@ -36,9 +41,6 @@ Parameters:
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
-  HasBedrockModelId: !Not [!Equals [!Ref BedrockModelId, ""]]
-  HasEmbeddingModelId: !Not [!Equals [!Ref EmbeddingModelId, ""]]
-  HasBedrockGuardrailId: !Not [!Equals [!Ref BedrockGuardrailId, ""]]
 
 Globals:
   Function:
@@ -129,12 +131,14 @@ Resources:
     Type: AWS::SQS::Queue
     Properties:
       FifoQueue: true
+      SqsManagedSseEnabled: true
       MessageRetentionPeriod: 1209600
 
   EventsQueue:
     Type: AWS::SQS::Queue
     Properties:
       FifoQueue: true
+      SqsManagedSseEnabled: true
       ContentBasedDeduplication: false
       MessageRetentionPeriod: 1209600
       VisibilityTimeout: 180
@@ -175,7 +179,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-webhook-intake"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.webhook_intake.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref WebhookIntakeFnLogGroup
@@ -210,13 +214,75 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/repopilot-${Stage}-event-processor"
       RetentionInDays: !Ref LogRetentionDays
 
+  EventProcessorFnRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess
+      Policies:
+        - PolicyName: EventProcessorLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt EventsQueue.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:ConditionCheckItem
+                Resource:
+                  - !GetAtt RepoPilotTable.Arn
+                  - !Sub "${RepoPilotTable.Arn}/index/*"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt ArtifactsBucket.Arn
+                  - !Sub "${ArtifactsBucket.Arn}/*"
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt AgentRunnerFn.Arn
+                  - !GetAtt ActionExecutorFn.Arn
+                  - !GetAtt SessionControlFn.Arn
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${EventProcessorFnLogGroup.Arn}:*"
+
   EventProcessorFn:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-event-processor"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.event_processor.handler.lambda_handler
       Timeout: 60
+      Role: !GetAtt EventProcessorFnRole.Arn
       LoggingConfig:
         LogGroup: !Ref EventProcessorFnLogGroup
       Environment:
@@ -232,27 +298,6 @@ Resources:
             BatchSize: 1
             FunctionResponseTypes:
               - ReportBatchItemFailures
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref RepoPilotTable
-        - S3ReadPolicy:
-            BucketName: !Ref ArtifactsBucket
-        - LambdaInvokePolicy:
-            FunctionName: !Ref AgentRunnerFn
-        - LambdaInvokePolicy:
-            FunctionName: !Ref ActionExecutorFn
-        - LambdaInvokePolicy:
-            FunctionName: !Ref SessionControlFn
-        - Statement:
-            Effect: Allow
-            Action: secretsmanager:GetSecretValue
-            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
-        - Statement:
-            Effect: Allow
-            Action:
-              - logs:CreateLogStream
-              - logs:PutLogEvents
-            Resource: !Sub "${EventProcessorFnLogGroup.Arn}:*"
 
   AgentRunnerFnLogGroup:
     Type: AWS::Logs::LogGroup
@@ -265,7 +310,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-agent-runner"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.agent_runner.handler.lambda_handler
       Timeout: 60
       MemorySize: 512
@@ -276,23 +321,12 @@ Resources:
             TableName: !Ref RepoPilotTable
         - Statement:
             Effect: Allow
-            Action:
-              - bedrock:InvokeModel
-              - bedrock:Converse
-              - bedrock:ApplyGuardrail
-            Resource:
-              - !If
-                - HasBedrockModelId
-                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
-                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
-              - !If
-                - HasEmbeddingModelId
-                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
-                - !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/*"
-              - !If
-                - HasBedrockGuardrailId
-                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${BedrockGuardrailId}"
-                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+            Action: bedrock:InvokeModel
+            Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+        - Statement:
+            Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
         - Statement:
             Effect: Allow
             Action:
@@ -310,7 +344,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-action-executor"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.action_executor.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref ActionExecutorFnLogGroup
@@ -338,7 +372,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-session-control"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.session_control.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref SessionControlFnLogGroup
@@ -368,7 +402,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-merge-executor"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.merge_executor.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref MergeExecutorFnLogGroup
@@ -396,7 +430,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-timer-handler"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.timer_handler.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref TimerHandlerFnLogGroup
@@ -420,7 +454,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-digest"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.digest.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref DigestFnLogGroup
@@ -448,7 +482,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "repopilot-${Stage}-incident-manager"
-      CodeUri: ../
+      CodeUri: ../.aws-sam/staging/
       Handler: functions.incident_manager.handler.lambda_handler
       LoggingConfig:
         LogGroup: !Ref IncidentManagerFnLogGroup

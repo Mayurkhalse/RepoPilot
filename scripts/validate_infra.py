@@ -242,53 +242,67 @@ def validate_template(path: Path = _TEMPLATE_PATH) -> list[str]:
         if matched_lg_id is not None:
             matched_log_groups.add(matched_lg_id)
 
-        # Check IAM policies for wildcard actions, Resource: "*", AgentRunner secrets, & scoped logs
+        # Check IAM policies (inline or explicit AWS::IAM::Role) for wildcards & scoped logs
         has_create_stream = False
         has_put_events = False
+        policy_statements: list[dict[str, Any]] = []
         for policy in props.get("Policies") or []:
             if not isinstance(policy, dict) or "Statement" not in policy:
                 continue
             stmts = policy["Statement"]
-            if isinstance(stmts, dict):
-                stmts = [stmts]
-            for stmt in stmts:
-                actions = stmt.get("Action")
-                action_list = [actions] if isinstance(actions, str) else list(actions or [])
-                log_resources = _statement_log_resources(stmt)
-                for act in action_list:
-                    act_str = str(act)
-                    if act_str == "*" or act_str.endswith(":*"):
-                        errors.append(f"{logical_id}: wildcard IAM Action '{act_str}' is forbidden")
-                    if logical_id == "AgentRunnerFn" and act_str.lower().startswith(
-                        "secretsmanager:"
-                    ):
-                        errors.append(
-                            "AgentRunnerFn: Secrets Manager access is forbidden by architecture"
-                        )
-                    if act_str in {"logs:CreateLogStream", "logs:PutLogEvents"}:
-                        if matched_lg_id is not None:
-                            expected_arn_prefix = f"${{{matched_lg_id}.Arn}}"
-                            if any(
-                                r.startswith("arn:aws:logs:*") or r.endswith(":*:*")
-                                for r in log_resources
-                            ):
-                                errors.append(
-                                    f"{logical_id}: overly broad CloudWatch Logs resource "
-                                    f"for '{act_str}'"
-                                )
-                            elif any(expected_arn_prefix in r for r in log_resources):
-                                if act_str == "logs:CreateLogStream":
-                                    has_create_stream = True
-                                else:
-                                    has_put_events = True
-                raw_res = stmt.get("Resource")
-                res_list = (
-                    raw_res
-                    if isinstance(raw_res, list)
-                    else ([raw_res] if raw_res is not None else [])
+            policy_statements.extend([stmts] if isinstance(stmts, dict) else list(stmts or []))
+
+        role_ref = _extract_intrinsic(props.get("Role"), ("!GetAtt", "Fn::GetAtt"))
+        role_id = (
+            role_ref.split(".", 1)[0]
+            if isinstance(role_ref, str)
+            else (str(role_ref[0]) if isinstance(role_ref, list) and len(role_ref) >= 1 else None)
+        )
+        if role_id and role_id in resources:
+            role_props = (resources[role_id] or {}).get("Properties") or {}
+            for r_pol in role_props.get("Policies") or []:
+                if not isinstance(r_pol, dict):
+                    continue
+                doc = r_pol.get("PolicyDocument") or {}
+                r_stmts = doc.get("Statement")
+                policy_statements.extend(
+                    [r_stmts] if isinstance(r_stmts, dict) else list(r_stmts or [])
                 )
-                if any(str(r).strip() == "*" for r in res_list):
-                    errors.append(f"{logical_id}: literal IAM Resource '*' is forbidden")
+
+        for stmt in policy_statements:
+            actions = stmt.get("Action")
+            action_list = [actions] if isinstance(actions, str) else list(actions or [])
+            log_resources = _statement_log_resources(stmt)
+            for act in action_list:
+                act_str = str(act)
+                if act_str == "*" or act_str.endswith(":*"):
+                    errors.append(f"{logical_id}: wildcard IAM Action '{act_str}' is forbidden")
+                if logical_id == "AgentRunnerFn" and act_str.lower().startswith("secretsmanager:"):
+                    errors.append(
+                        "AgentRunnerFn: Secrets Manager access is forbidden by architecture"
+                    )
+                if act_str in {"logs:CreateLogStream", "logs:PutLogEvents"}:
+                    if matched_lg_id is not None:
+                        expected_arn_prefix = f"${{{matched_lg_id}.Arn}}"
+                        if any(
+                            r.startswith("arn:aws:logs:*") or r.endswith(":*:*")
+                            for r in log_resources
+                        ):
+                            errors.append(
+                                f"{logical_id}: overly broad CloudWatch Logs resource "
+                                f"for '{act_str}'"
+                            )
+                        elif any(expected_arn_prefix in r for r in log_resources):
+                            if act_str == "logs:CreateLogStream":
+                                has_create_stream = True
+                            else:
+                                has_put_events = True
+            raw_res = stmt.get("Resource")
+            res_list = (
+                raw_res if isinstance(raw_res, list) else ([raw_res] if raw_res is not None else [])
+            )
+            if any(str(r).strip() == "*" for r in res_list):
+                errors.append(f"{logical_id}: literal IAM Resource '*' is forbidden")
 
         if matched_lg_id is not None and not (has_create_stream and has_put_events):
             errors.append(

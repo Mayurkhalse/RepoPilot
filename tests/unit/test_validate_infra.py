@@ -17,10 +17,102 @@ def _write_tpl(tmp_path: Path, name: str, content: str) -> Path:
 
 @pytest.mark.unit
 def test_repo_template_passes_all_static_checks_and_scopes_embedding_model() -> None:
-    text = Path("infra/template.yaml").read_text(encoding="utf-8")
-    assert "HasEmbeddingModelId:" in text
-    assert "foundation-model/${EmbeddingModelId}" in text
+    import yaml
+
+    from scripts.validate_infra import _CFNSafeLoader
+
+    raw = Path("infra/template.yaml").read_text(encoding="utf-8")
+    assert "foundation-model/*" not in raw
+    assert "guardrail/*" not in raw
+    assert "bedrock:ApplyGuardrail" not in raw
+    assert "inference-profile" not in raw
+
+    data = yaml.load(raw, Loader=_CFNSafeLoader)  # noqa: S506
+    params = data["Parameters"]
+    for p_name in ("BedrockModelId", "EmbeddingModelId", "GitHubAppId"):
+        assert "Default" not in params[p_name], f"{p_name} must be mandatory"
+        assert params[p_name]["MinLength"] == 1
+        assert "AllowedPattern" in params[p_name]
+    assert params["GitHubAppId"]["AllowedPattern"] == "^[0-9]+$"
+
+    import tomllib
+
+    samcfg = tomllib.loads(Path("samconfig.toml").read_text(encoding="utf-8"))
+    assert samcfg["dev"]["global"]["parameters"]["profile"] == "repopilot"
+
+    agent_policies = data["Resources"]["AgentRunnerFn"]["Properties"]["Policies"]
+    bedrock_stmts = [
+        p["Statement"]
+        for p in agent_policies
+        if isinstance(p, dict)
+        and "Statement" in p
+        and str(p["Statement"].get("Action", "")).startswith("bedrock:")
+    ]
+    assert bedrock_stmts == [
+        {
+            "Effect": "Allow",
+            "Action": "bedrock:InvokeModel",
+            "Resource": {
+                "!Sub": "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+            },
+        },
+        {
+            "Effect": "Allow",
+            "Action": "bedrock:InvokeModel",
+            "Resource": {
+                "!Sub": "arn:aws:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}"
+            },
+        },
+    ]
     assert validate_template(Path("infra/template.yaml")) == []
+
+
+@pytest.mark.unit
+def test_event_processor_uses_explicit_role_with_scoped_sqs_no_managed_sqs_policy() -> None:
+    import yaml
+
+    from scripts.validate_infra import _CFNSafeLoader
+
+    raw = Path("infra/template.yaml").read_text(encoding="utf-8")
+    assert "AWSLambdaSQSQueueExecutionRole" not in raw
+
+    data = yaml.load(raw, Loader=_CFNSafeLoader)  # noqa: S506
+    ep_props = data["Resources"]["EventProcessorFn"]["Properties"]
+    assert ep_props["Role"] == {"!GetAtt": "EventProcessorFnRole.Arn"}
+    assert ep_props["Events"]["SQSEvents"]["Properties"]["Queue"] == {"!GetAtt": "EventsQueue.Arn"}
+
+    role_props = data["Resources"]["EventProcessorFnRole"]["Properties"]
+    assert role_props["ManagedPolicyArns"] == [
+        "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+        "arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess",
+    ]
+    stmts = role_props["Policies"][0]["PolicyDocument"]["Statement"]
+    sqs_stmts = [
+        s
+        for s in stmts
+        if any(
+            str(a).startswith("sqs:")
+            for a in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+        )
+    ]
+    assert sqs_stmts == [
+        {
+            "Effect": "Allow",
+            "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+            "Resource": {"!GetAtt": "EventsQueue.Arn"},
+        }
+    ]
+
+
+@pytest.mark.unit
+def test_sqs_queues_enable_managed_sse() -> None:
+    import yaml
+
+    from scripts.validate_infra import _CFNSafeLoader
+
+    data = yaml.load(Path("infra/template.yaml").read_text(encoding="utf-8"), Loader=_CFNSafeLoader)  # noqa: S506
+    for q_name in ("EventsQueue", "EventsDLQ"):
+        assert data["Resources"][q_name]["Properties"]["SqsManagedSseEnabled"] is True
 
 
 @pytest.mark.unit
