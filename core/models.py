@@ -114,6 +114,7 @@ class NormalisedText(BaseModel):
     text: str
     original_len: int = Field(ge=0)
     stripped_features: list[str] = Field(default_factory=list)
+    decoded_payloads: list[str] = Field(default_factory=list)
 
 
 class GuardResult(BaseModel):

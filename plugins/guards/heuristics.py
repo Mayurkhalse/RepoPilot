@@ -86,11 +86,23 @@ class HeuristicsGuard:
     def screen(self, item: NormalisedText, tier: str) -> GuardResult:
         score = 0.0
         reasons: list[str] = []
+        matched_labels: set[str] = set()
 
         for label, weight, pattern in _PATTERNS:
             if pattern.search(item.text):
                 score += weight
+                matched_labels.add(label)
                 reasons.append(f"heuristic:{label}")
+
+        # Screen bounded decoded payloads (GRD-003) without double-counting matched labels
+        for decoded in item.decoded_payloads:
+            for label, weight, pattern in _PATTERNS:
+                if label in matched_labels:
+                    continue
+                if pattern.search(decoded):
+                    score += weight
+                    matched_labels.add(label)
+                    reasons.append(f"decoded_heuristic:{label}")
 
         for feature in item.stripped_features:
             weight = _STRIPPED_FEATURE_WEIGHTS.get(feature, 0.0)
