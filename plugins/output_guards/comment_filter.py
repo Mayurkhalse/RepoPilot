@@ -39,7 +39,12 @@ _INVISIBLE_SCAN_RE = re.compile(
     r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
 )
 
-_URL_RE = re.compile(r"https?://[^\s\)\]>\"']+")
+_URL_RE = re.compile(
+    r"(?:https?|ftp|file|javascript|data|vbscript)://[^\s\)\]>\"']+"
+    r"|(?<![A-Za-z0-9:/])//[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:/[^\s\)\]>\"']*)?"
+    r"|\b(?:javascript|data|vbscript):[^\s\)\]>\"']+",
+    re.IGNORECASE,
+)
 
 
 _INLINE_MD_MARKERS_RE = re.compile(r"[`*_~]+")
@@ -98,15 +103,46 @@ class CommentFilterGuard:
         self._max_chars = max_chars
 
     def _is_url_allowed(self, url: str) -> bool:
-        parsed = urlparse(url)
-        host_and_path = f"{parsed.netloc}{parsed.path}".lower()
-        host = parsed.netloc.lower()
+        cleaned = url.strip()
+        if cleaned.startswith("//"):
+            return False
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"https", "http"}:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is not None and not (
+            (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+        ):
+            return False
+        raw_host = (parsed.hostname or "").lower().rstrip(".")
+        if not raw_host:
+            return False
+        try:
+            host = raw_host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return False
+        host_and_path = f"{host}{parsed.path}".lower()
         for allowed in self._allowlist:
-            if "/" in allowed:
-                if host_and_path == allowed or host_and_path.startswith(allowed + "/"):
+            allowed_norm = allowed.lower().strip("/")
+            if not allowed_norm:
+                continue
+            if "/" in allowed_norm:
+                allowed_host, allowed_rest = allowed_norm.split("/", 1)
+                allowed_host = allowed_host.rstrip(".")
+                if host == allowed_host and (
+                    host_and_path == f"{allowed_host}/{allowed_rest}"
+                    or host_and_path.startswith(f"{allowed_host}/{allowed_rest}/")
+                ):
                     return True
             else:
-                if host == allowed or host.endswith("." + allowed):
+                allowed_host = allowed_norm.rstrip(".")
+                if host == allowed_host or host.endswith("." + allowed_host):
                     return True
         return False
 
