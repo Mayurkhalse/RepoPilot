@@ -57,37 +57,55 @@ def execute_merge(
                 allowed=False, rule="session_inactive", reason="holiday session inactive"
             ),
         )
-    if store is not None:
+    if store is None:
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="store_unavailable",
+                reason="persistent store required for veto, rescreen, and merge-lock checks",
+            ),
+        )
+    try:
         veto_marker = store.get_item(
             f"ITEM#{job.repo_id}#PR#{facts.number}",
             "VETO#ACTIVE",
             consistent_read=True,
         )
-        if veto_marker is not None:
-            vetoed_by = veto_marker.get("vetoed_by", "maintainer")
-            return MergeExecutionResult(
-                merged=False,
-                decision=Decision(
-                    allowed=False,
-                    rule="vetoed",
-                    reason=f"persistent veto active (by {vetoed_by})",
-                ),
-            )
-        # Mandatory quarantine rescreen gate (P1V-003)
         pr_record = store.get_item(
             f"REPO#{job.repo_id}",
             f"ITEM#pr#{facts.number}",
             consistent_read=True,
         )
-        if pr_record is not None and pr_record.get("requires_rescreen") is True:
-            return MergeExecutionResult(
-                merged=False,
-                decision=Decision(
-                    allowed=False,
-                    rule="rescreen_required",
-                    reason="released quarantined PR requires fresh screening before merge",
-                ),
-            )
+    except Exception as exc:  # noqa: BLE001 - fail closed on persistent store failure
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="store_read_failed",
+                reason=f"failed to read persistent merge checks ({type(exc).__name__})",
+            ),
+        )
+    if veto_marker is not None:
+        vetoed_by = veto_marker.get("vetoed_by", "maintainer")
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="vetoed",
+                reason=f"persistent veto active (by {vetoed_by})",
+            ),
+        )
+    # Mandatory quarantine rescreen gate (P1V-003)
+    if pr_record is not None and pr_record.get("requires_rescreen") is True:
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="rescreen_required",
+                reason="released quarantined PR requires fresh screening before merge",
+            ),
+        )
     if job.status == "vetoed":
         return MergeExecutionResult(
             merged=False,
@@ -131,7 +149,7 @@ def execute_merge(
 
     # Atomic conditional merge claim visible to concurrent workers & /veto
     lock_pk, lock_sk = _merge_lock_key(job.repo_id, facts.number)
-    if store is not None:
+    try:
         claimed = store.put_item(
             {
                 "PK": lock_pk,
@@ -143,31 +161,51 @@ def execute_merge(
             },
             if_not_exists=True,
         )
-        if not claimed:
-            return MergeExecutionResult(
-                merged=False,
-                decision=Decision(
-                    allowed=False,
-                    rule="merge_lock_contended",
-                    reason="another merge claim or uncertain outcome already exists for this PR",
-                ),
-            )
-        # Re-check veto marker immediately AFTER winning the lock to narrow the race window
+    except Exception as exc:  # noqa: BLE001 - fail closed if lock claim fails
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="store_read_failed",
+                reason=f"failed to claim merge lock ({type(exc).__name__})",
+            ),
+        )
+    if not claimed:
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="merge_lock_contended",
+                reason="another merge claim or uncertain outcome already exists for this PR",
+            ),
+        )
+    # Re-check veto marker immediately AFTER winning the lock to narrow the race window
+    try:
         post_lock_veto = store.get_item(
             f"ITEM#{job.repo_id}#PR#{facts.number}",
             "VETO#ACTIVE",
             consistent_read=True,
         )
-        if post_lock_veto is not None:
-            store.delete_item(lock_pk, lock_sk)
-            return MergeExecutionResult(
-                merged=False,
-                decision=Decision(
-                    allowed=False,
-                    rule="vetoed",
-                    reason="veto arrived before external merge call; lock released",
-                ),
-            )
+    except Exception as exc:  # noqa: BLE001 - release lock before external call and fail closed
+        store.delete_item(lock_pk, lock_sk)
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="store_read_failed",
+                reason=f"post-lock veto check failed ({type(exc).__name__}); lock released",
+            ),
+        )
+    if post_lock_veto is not None:
+        store.delete_item(lock_pk, lock_sk)
+        return MergeExecutionResult(
+            merged=False,
+            decision=Decision(
+                allowed=False,
+                rule="vetoed",
+                reason="veto arrived before external merge call; lock released",
+            ),
+        )
 
     try:
         resp = gh_write.merge_pull_request(

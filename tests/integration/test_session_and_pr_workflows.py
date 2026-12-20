@@ -151,7 +151,7 @@ def test_session_control_commands_and_permissions(
 
 @pytest.mark.integration
 def test_merge_executor_all_safety_gates_and_explicit_approval(
-    example_config: Any, fake_gh: Any
+    example_config: Any, ddb_store: Any, fake_gh: Any
 ) -> None:
     cfg = example_config.model_copy(deep=True)
     cfg.merge_policy.enabled = True
@@ -200,6 +200,7 @@ def test_merge_executor_all_safety_gates_and_explicit_approval(
             cfg=cfg,
             state=RepoState(session_active=True),
             gh_write=fake_gh,
+            store=ddb_store,
         ).decision.rule
         == "vetoed"
     )
@@ -216,6 +217,7 @@ def test_merge_executor_all_safety_gates_and_explicit_approval(
             cfg=cfg,
             state=RepoState(session_active=True),
             gh_write=fake_gh,
+            store=ddb_store,
         ).decision.rule
         == "sha_mismatch"
     )
@@ -233,6 +235,7 @@ def test_merge_executor_all_safety_gates_and_explicit_approval(
         cfg=cfg,
         state=RepoState(session_active=True),
         gh_write=fake_gh,
+        store=ddb_store,
         require_explicit_approval=True,
     )
     assert res.merged is True and res.merge_commit_sha == "merged-5-h1"

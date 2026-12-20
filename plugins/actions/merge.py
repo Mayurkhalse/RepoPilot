@@ -7,6 +7,7 @@ maintainer approval gating to `functions.merge_executor.handler.execute_merge`.
 from __future__ import annotations
 
 from core.config import Config
+from core.ddb import DynamoDBStore
 from core.github_client import GitHubWriteClient
 from core.models import (
     ActionProposal,
@@ -25,6 +26,9 @@ class MergeAction:
 
     name = "merge"
     kind = "merge"
+
+    def __init__(self, store: DynamoDBStore | None = None) -> None:
+        self._store = store
 
     def execute(self, proposal: ActionProposal, gh: GitHubWriteClient) -> ActionResult:
         if proposal.kind != "merge":
@@ -98,6 +102,17 @@ class MergeAction:
                 reason=f"invalid merge payload: {type(exc).__name__}",
             )
 
+        store = self._store if self._store is not None else payload.get("store")
+        if store is None:
+            return ActionResult(
+                allowed=False,
+                executed=False,
+                kind="merge",
+                target=proposal.target,
+                rule="merge_action.store_unavailable",
+                reason="persistent store required for merge execution (fail closed)",
+            )
+
         require_explicit = bool(payload.get("require_explicit_approval", True))
         result = execute_merge(
             repo_full_name=str(payload["repo_full_name"]),
@@ -109,6 +124,7 @@ class MergeAction:
             state=state,
             gh_write=gh,
             require_explicit_approval=require_explicit,
+            store=store,
         )
         return ActionResult(
             allowed=result.decision.allowed,

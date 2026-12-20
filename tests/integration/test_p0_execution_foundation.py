@@ -296,7 +296,7 @@ def test_action_plugins_enforce_security_guards() -> None:
         verified_sha="h1",
         veto_until=datetime.now(UTC),
     )
-    m_no_ack = MergeAction().execute(
+    m_no_ack = MergeAction(store=InMemoryDynamoDBStore()).execute(
         ActionProposal(
             kind="merge",
             target="pr#7",

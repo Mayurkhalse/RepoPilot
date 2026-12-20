@@ -171,6 +171,8 @@ def test_merge_executor_requires_explicit_approval_in_v1() -> None:
         verified_sha="sha-1",
         veto_until=datetime.now(UTC),
     )
+    from core.ddb import InMemoryDynamoDBStore
+
     res = execute_merge(
         repo_full_name="org/repo",
         job=job,
@@ -181,6 +183,7 @@ def test_merge_executor_requires_explicit_approval_in_v1() -> None:
         state=RepoState(session_active=True),
         gh_write=None,
         require_explicit_approval=True,
+        store=InMemoryDynamoDBStore(),
     )
     assert res.merged is False
     assert res.decision.rule == "explicit_approval_required"
