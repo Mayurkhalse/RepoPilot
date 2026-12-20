@@ -102,7 +102,7 @@ class MergeAction:
                 reason=f"invalid merge payload: {type(exc).__name__}",
             )
 
-        store = self._store if self._store is not None else payload.get("store")
+        store = self._store
         if store is None:
             return ActionResult(
                 allowed=False,
@@ -110,7 +110,7 @@ class MergeAction:
                 kind="merge",
                 target=proposal.target,
                 rule="merge_action.store_unavailable",
-                reason="persistent store required for merge execution (fail closed)",
+                reason="trusted constructor-injected store required (fail closed)",
             )
 
         require_explicit = bool(payload.get("require_explicit_approval", True))
