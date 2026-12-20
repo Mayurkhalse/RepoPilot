@@ -23,7 +23,30 @@ _APPROVAL_RE = re.compile(
     r"(?i)\b(approved|lgtm|looks good to merge|merging now|will be merged|ready to merge)\b"
 )
 
+_APPROVAL_PUNCT_RE = re.compile(
+    r"(?i)\b("
+    r"l[\s.\-_]*g[\s.\-_]*t[\s.\-_]*m|"
+    r"a[\s.\-_]*p[\s.\-_]*p[\s.\-_]*r[\s.\-_]*o[\s.\-_]*v[\s.\-_]*e[\s.\-_]*d|"
+    r"ready[\s.\-_]+to[\s.\-_]+merge|"
+    r"looks[\s.\-_]+good[\s.\-_]+to[\s.\-_]+merge|"
+    r"merging[\s.\-_]+now|"
+    r"will[\s.\-_]+be[\s.\-_]+merged"
+    r")\b"
+)
+
+_INVISIBLE_SCAN_RE = re.compile(
+    r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+)
+
 _URL_RE = re.compile(r"https?://[^\s\)\]>\"']+")
+
+
+def _normalize_for_scan(text: str) -> str:
+    """Build a dedicated security-scanning representation without mutating published output."""
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = _INVISIBLE_SCAN_RE.sub("", normalized)
+    normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return re.sub(r"\s+", " ", normalized).strip()
 
 
 def _canonical_repo_path(raw: str) -> str | None:
@@ -96,15 +119,27 @@ class CommentFilterGuard:
                 reason=f"comment length {len(body)} exceeds max {self._max_chars}",
             )
 
+        # Build a separate security-scanning representation (fail closed on error).
+        # Original `body` is preserved untouched for legitimate publishing.
+        try:
+            scan_body = _normalize_for_scan(body)
+        except Exception as exc:  # noqa: BLE001 - fail closed on normalization failure
+            return Decision(
+                allowed=False,
+                rule="comment_filter.normalization_error",
+                reason=f"output security normalization failed ({type(exc).__name__})",
+            )
+
         for pat in _SECRET_PATTERNS:
-            if pat.search(body):
+            if pat.search(body) or pat.search(scan_body):
                 return Decision(
                     allowed=False,
                     rule="comment_filter.secret",
                     reason="comment contains potential secret or credential pattern",
                 )
 
-        for url in _URL_RE.findall(body):
+        urls = set(_URL_RE.findall(body)) | set(_URL_RE.findall(scan_body))
+        for url in urls:
             if not self._is_url_allowed(url):
                 return Decision(
                     allowed=False,
@@ -112,7 +147,9 @@ class CommentFilterGuard:
                     reason=f"URL not in allowlist: {urlparse(url).netloc}",
                 )
 
-        if _APPROVAL_RE.search(body) and not (ctx.has_policy_decision and ctx.policy_allowed):
+        if (_APPROVAL_RE.search(scan_body) or _APPROVAL_PUNCT_RE.search(scan_body)) and not (
+            ctx.has_policy_decision and ctx.policy_allowed
+        ):
             return Decision(
                 allowed=False,
                 rule="comment_filter.approval_language",
