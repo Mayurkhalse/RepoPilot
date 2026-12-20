@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import posixpath
 import re
 import unicodedata
@@ -41,11 +42,16 @@ _INVISIBLE_SCAN_RE = re.compile(
 _URL_RE = re.compile(r"https?://[^\s\)\]>\"']+")
 
 
+_INLINE_MD_MARKERS_RE = re.compile(r"[`*_~]+")
+
+
 def _normalize_for_scan(text: str) -> str:
     """Build a dedicated security-scanning representation without mutating published output."""
-    normalized = unicodedata.normalize("NFKC", text)
+    normalized = html.unescape(text)
+    normalized = unicodedata.normalize("NFKC", normalized)
     normalized = _INVISIBLE_SCAN_RE.sub("", normalized)
     normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    normalized = _INLINE_MD_MARKERS_RE.sub("", normalized)
     return re.sub(r"\s+", " ", normalized).strip()
 
 
