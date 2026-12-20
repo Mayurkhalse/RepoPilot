@@ -1,0 +1,40 @@
+# Exclude non-runtime files from AWS SAM Lambda deployment packages
+.git/
+.github/
+.aws-sam/
+.venv/
+venv/
+.hypothesis/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage
+htmlcov/
+
+# Frontend, docs, tests, infra, tooling
+frontend/
+docs/
+tests/
+infra/
+scripts/
+localstack_data/
+
+# Secrets & local config (never package)
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+secrets.json
+samconfig.toml
+samconfig.toml.local
+
+# Repo metadata & docs
+*.md
+Makefile
+pyproject.toml
+holiday-mode.example.yml

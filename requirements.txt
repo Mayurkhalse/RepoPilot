@@ -1,0 +1,9 @@
+# RepoPilot MVP Lambda runtime dependencies (Python 3.12 / Linux x86_64)
+# Matches pyproject.toml runtime + agent constraints; boto3 is provided by AWS Lambda runtime.
+pydantic>=2.6,<3.0
+pydantic-settings>=2.2,<3.0
+PyYAML>=6.0,<7.0
+httpx>=0.27,<1.0
+cryptography>=42.0,<47.0
+tenacity>=8.2,<10.0
+langgraph>=1.0.10,<2.0
