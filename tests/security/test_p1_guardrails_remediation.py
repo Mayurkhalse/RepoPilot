@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from core.ddb import InMemoryDynamoDBStore, item_key
+from core.ddb import InMemoryDynamoDBStore, ack_key, item_key
 from core.models import (
     ActionProposal,
     Classification,
@@ -117,6 +117,16 @@ def test_grd001_merge_action_requires_store_and_enforces_veto_and_rescreen(
     assert blocked.rule == "rescreen_required"
 
     store.put_item({"PK": pk, "SK": sk, "requires_rescreen": False})
+    ak_pk, ak_sk = ack_key("42", 9, "maintainer")
+    store.put_item(
+        {
+            "PK": ak_pk,
+            "SK": ak_sk,
+            "user": "maintainer",
+            "head_sha": "sha-ok",
+            "at": "2026-01-01T00:00:00+00:00",
+        }
+    )
     allowed = MergeAction(store=store).execute(proposal, fake_gh)
     assert allowed.executed is True
     assert allowed.allowed is True
@@ -144,6 +154,16 @@ def test_grd001_post_lock_failure_releases_lock(example_config: Any, fake_gh: An
             return super().get_item(pk, sk, consistent_read=consistent_read)
 
     store = _PostLockFailStore()
+    ak_pk, ak_sk = ack_key("42", 9, "maintainer")
+    store.put_item(
+        {
+            "PK": ak_pk,
+            "SK": ak_sk,
+            "user": "maintainer",
+            "head_sha": "sha-ok",
+            "at": "2026-01-01T00:00:00+00:00",
+        }
+    )
     res = execute_merge(**inputs, gh_write=fake_gh, store=store)
     assert res.merged is False
     assert res.decision.rule == "store_read_failed"

@@ -171,6 +171,8 @@ def persist_verdict(
     item_type: str,
     number: int,
     verdict: CombinedGuardVerdict,
+    *,
+    head_sha: str | None = None,
 ) -> str:
     verdict_id = new_ulid()
     pk, sk = verdict_key(repo_id, item_type, number, verdict_id)
@@ -182,6 +184,7 @@ def persist_verdict(
             "verdict": verdict.verdict,
             "score": str(verdict.score),
             "trust_tier": verdict.trust_tier,
+            "head_sha": (head_sha or "").strip(),
             "fields_screened": verdict.fields_screened,
             "reasons": verdict.reasons,
             "layers": [r.model_dump(mode="json") for r in verdict.layer_results],

@@ -411,6 +411,10 @@ Resources:
             TableName: !Ref RepoPilotTable
         - Statement:
             Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${ArtifactsBucket.Arn}/config-snapshots/*"
+        - Statement:
+            Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:repopilot/github-app-key*"
         - Statement:

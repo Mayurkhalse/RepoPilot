@@ -222,7 +222,17 @@ def test_merge_executor_all_safety_gates_and_explicit_approval(
         == "sha_mismatch"
     )
 
-    # Happy path with CI pass + explicit maintainer_ack on exact head SHA
+    # Happy path with CI pass + persisted maintainer ACK on exact head SHA
+    ak_pk, ak_sk = ack_key("42", 5, "maintainer")
+    ddb_store.put_item(
+        {
+            "PK": ak_pk,
+            "SK": ak_sk,
+            "user": "maintainer",
+            "head_sha": "h1",
+            "at": "2026-01-01T00:00:00+00:00",
+        }
+    )
     res = execute_merge(
         repo_full_name="org/repo",
         job=job,

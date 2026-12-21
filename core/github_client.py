@@ -54,6 +54,8 @@ class GitHubWriteClient(GitHubReadClient, Protocol):
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"', re.IGNORECASE)
 _PR_FILES_PER_PAGE = 100
 _PR_FILES_MAX_PAGES = 30  # GitHub hard cap: 3,000 files per PR
+_CHECK_RUNS_PER_PAGE = 100
+_CHECK_RUNS_MAX_PAGES = 10  # Cap at 1,000 check runs per commit; fail closed if exceeded
 
 
 def _validate_next_url(
@@ -294,17 +296,101 @@ class GitHubRESTClient:
         data = self._request("GET", f"/repos/{full_name}/collaborators/{username}/permission")
         return str(data.get("permission", "none")).lower()
 
-    def get_combined_ci_status(self, full_name: str, head_sha: str) -> str:
-        data = self._request("GET", f"/repos/{full_name}/commits/{head_sha}/check-runs")
-        runs = data.get("check_runs", [])
-        if not runs:
+    def get_combined_ci_status(
+        self,
+        full_name: str,
+        head_sha: str,
+        *,
+        per_page: int = _CHECK_RUNS_PER_PAGE,
+        max_pages: int = _CHECK_RUNS_MAX_PAGES,
+    ) -> str:
+        bounded_per_page = max(1, min(100, int(per_page)))
+        bounded_max_pages = max(1, int(max_pages))
+        expected_path = f"/repos/{full_name}/commits/{head_sha}/check-runs"
+        runs: list[Any] = []
+        seen_urls: set[str] = set()
+        next_url: str | None = expected_path
+        params: dict[str, Any] | None = {"per_page": bounded_per_page, "page": 1}
+        reported_total: int | None = None
+
+        try:
+            for _page_num in range(1, bounded_max_pages + 1):
+                if next_url is None:
+                    break
+                req_key = _canonical_pagination_key(
+                    next_url if next_url.startswith("http") else f"{self._base_url}{next_url}",
+                    params,
+                )
+                if req_key in seen_urls:
+                    return "error"
+                seen_urls.add(req_key)
+
+                resp = self._request_response("GET", next_url, params=params)
+                checks_data = resp.json()
+                if not isinstance(checks_data, dict):
+                    return "error"
+                page_runs = checks_data.get("check_runs", [])
+                if not isinstance(page_runs, list):
+                    return "error"
+                if "total_count" in checks_data:
+                    raw_total = checks_data["total_count"]
+                    if isinstance(raw_total, bool) or not isinstance(raw_total, int):
+                        return "error"
+                    reported_total = raw_total if reported_total is None else max(
+                        reported_total, raw_total
+                    )
+                runs.extend(page_runs)
+
+                link_header = resp.headers.get("Link") or resp.headers.get("link")
+                parsed_next = _parse_next_link(
+                    link_header,
+                    base_url=self._base_url,
+                    expected_path=expected_path,
+                )
+                if parsed_next:
+                    next_url = parsed_next
+                    params = None
+                else:
+                    next_url = None
+                    break
+            else:
+                if next_url is not None:
+                    return "error"
+
+            if reported_total is not None and len(runs) < reported_total:
+                return "error"
+
+            status_data = self._request("GET", f"/repos/{full_name}/commits/{head_sha}/status")
+        except (ExternalServiceError, ValueError):
             return "error"
-        conclusions = [r.get("conclusion") for r in runs]
-        if any(c in {"failure", "cancelled", "timed_out", "action_required"} for c in conclusions):
+
+        statuses = status_data.get("statuses", []) if isinstance(status_data, dict) else []
+        if not isinstance(statuses, list):
+            return "error"
+        legacy_state = str(status_data.get("state") or "").lower() if statuses else ""
+
+        # Missing both check runs and legacy commit statuses must never pass.
+        if not runs and not statuses:
+            return "error"
+
+        # Any failing check run or legacy commit status fails CI.
+        failing = {"failure", "cancelled", "timed_out", "action_required"}
+        if any(r.get("conclusion") in failing for r in runs if isinstance(r, dict)):
             return "fail"
-        if all(c in {"success", "neutral", "skipped"} for c in conclusions):
-            return "pass"
-        return "error"
+        if legacy_state in {"failure", "error"}:
+            return "fail"
+
+        # Any incomplete/pending check run or legacy status must never pass.
+        passing = {"success", "neutral", "skipped"}
+        for run in runs:
+            if not isinstance(run, dict):
+                return "error"
+            if run.get("status") != "completed" or run.get("conclusion") not in passing:
+                return "pending"
+        if statuses and legacy_state != "success":
+            return "pending" if legacy_state == "pending" else "error"
+
+        return "pass"
 
     def post_comment(self, full_name: str, number: int, body: str) -> dict[str, Any]:
         return dict(

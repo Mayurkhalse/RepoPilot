@@ -257,7 +257,11 @@ def test_github_rest_client_and_app_jwt() -> None:
         if request.url.path == "/repos/org/repo/collaborators/alice/permission":
             return httpx.Response(200, json={"permission": "admin"})
         if request.url.path == "/repos/org/repo/commits/sha1/check-runs":
-            return httpx.Response(200, json={"check_runs": [{"conclusion": "success"}]})
+            return httpx.Response(
+                200, json={"check_runs": [{"status": "completed", "conclusion": "success"}]}
+            )
+        if request.url.path == "/repos/org/repo/commits/sha1/status":
+            return httpx.Response(200, json={"statuses": []})
         if request.url.path == "/repos/org/repo/issues/1/comments":
             return httpx.Response(201, json={"id": 42})
         if request.url.path == "/repos/org/repo/issues/1/labels":

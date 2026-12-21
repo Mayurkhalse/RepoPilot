@@ -579,7 +579,14 @@ def process_event_envelope(
             guards=deps.input_guards,
             config=deps.config,
         )
-        persist_verdict(deps.store, ev.repo.repo_id, ev.item.item_type, ev.item.number, verdict)
+        persist_verdict(
+            deps.store,
+            ev.repo.repo_id,
+            ev.item.item_type,
+            ev.item.number,
+            verdict,
+            head_sha=ev.item.head_sha,
+        )
         log_activity(
             deps.store,
             session_id,

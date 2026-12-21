@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
-from core.ddb import item_key
+from core.ddb import ack_key, item_key
 from core.errors import ExternalServiceError
 from core.github_client import GitHubRESTClient
 from core.models import (
@@ -111,6 +111,16 @@ def test_p1v002_merge_lock_prevents_concurrent_merge_and_records_uncertain_failu
     ]
 
     # Existing in-flight merge lock blocks second worker
+    ak_pk, ak_sk = ack_key("42", 5, "maintainer")
+    ddb_store.put_item(
+        {
+            "PK": ak_pk,
+            "SK": ak_sk,
+            "user": "maintainer",
+            "head_sha": "h1",
+            "at": "2026-01-01T00:00:00+00:00",
+        }
+    )
     ddb_store.put_item(
         {"PK": "ITEM#42#PR#5", "SK": "MERGE#LOCK", "status": "merging", "job_id": "j0"}
     )

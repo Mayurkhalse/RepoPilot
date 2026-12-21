@@ -26,9 +26,13 @@ class DynamoDBStore(Protocol):
         if_not_exists: bool = False,
     ) -> bool: ...
 
-    def delete_item(self, pk: str, sk: str) -> None: ...
+    def delete_item(
+        self, pk: str, sk: str, *, expected_job_id: str | None = None
+    ) -> None: ...
 
-    def query_prefix(self, pk: str, sk_prefix: str) -> list[dict[str, Any]]: ...
+    def query_prefix(
+        self, pk: str, sk_prefix: str, *, consistent_read: bool = False
+    ) -> list[dict[str, Any]]: ...
 
     def increment_counter(self, pk: str, sk: str, ttl_seconds: int) -> int: ...
 
@@ -83,23 +87,36 @@ class BotoDynamoDBStore:
                 return False
             raise ExternalServiceError(f"DynamoDB put_item failed: {exc}") from exc
 
-    def delete_item(self, pk: str, sk: str) -> None:
+    def delete_item(self, pk: str, sk: str, *, expected_job_id: str | None = None) -> None:
+        kwargs: dict[str, Any] = {"Key": {"PK": pk, "SK": sk}}
+        if expected_job_id is not None:
+            kwargs["ConditionExpression"] = "job_id = :expected_job_id"
+            kwargs["ExpressionAttributeValues"] = {":expected_job_id": expected_job_id}
         try:
-            self._table.delete_item(Key={"PK": pk, "SK": sk})
+            self._table.delete_item(**kwargs)
         except Exception as exc:
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if expected_job_id is not None and code == "ConditionalCheckFailedException":
+                raise ExternalServiceError(
+                    "DynamoDB conditional delete failed: lock owner mismatch"
+                ) from exc
             raise ExternalServiceError(f"DynamoDB delete_item failed: {exc}") from exc
 
-    def query_prefix(self, pk: str, sk_prefix: str) -> list[dict[str, Any]]:
+    def query_prefix(
+        self, pk: str, sk_prefix: str, *, consistent_read: bool = False
+    ) -> list[dict[str, Any]]:
         try:
             from boto3.dynamodb.conditions import Key  # type: ignore[import-untyped]
 
             resp = self._table.query(
-                KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with(sk_prefix)
+                KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with(sk_prefix),
+                ConsistentRead=consistent_read,
             )
             items: list[dict[str, Any]] = list(resp.get("Items", []))
             while "LastEvaluatedKey" in resp:
                 resp = self._table.query(
                     KeyConditionExpression=Key("PK").eq(pk) & Key("SK").begins_with(sk_prefix),
+                    ConsistentRead=consistent_read,
                     ExclusiveStartKey=resp["LastEvaluatedKey"],
                 )
                 items.extend(resp.get("Items", []))
@@ -151,10 +168,22 @@ class InMemoryDynamoDBStore:
         self._items[key] = dict(item)
         return True
 
-    def delete_item(self, pk: str, sk: str) -> None:
+    def delete_item(self, pk: str, sk: str, *, expected_job_id: str | None = None) -> None:
+        if expected_job_id is not None:
+            existing = self._items.get((pk, sk))
+            if existing is None or self._is_expired(existing):
+                raise ExternalServiceError(
+                    "DynamoDB conditional delete failed: lock owner mismatch"
+                )
+            if existing.get("job_id") != expected_job_id:
+                raise ExternalServiceError(
+                    "DynamoDB conditional delete failed: lock owner mismatch"
+                )
         self._items.pop((pk, sk), None)
 
-    def query_prefix(self, pk: str, sk_prefix: str) -> list[dict[str, Any]]:
+    def query_prefix(
+        self, pk: str, sk_prefix: str, *, consistent_read: bool = False
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for (item_pk, item_sk), item in sorted(self._items.items()):
             if item_pk == pk and item_sk.startswith(sk_prefix):

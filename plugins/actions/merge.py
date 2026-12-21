@@ -27,8 +27,14 @@ class MergeAction:
     name = "merge"
     kind = "merge"
 
-    def __init__(self, store: DynamoDBStore | None = None) -> None:
+    def __init__(
+        self,
+        store: DynamoDBStore | None = None,
+        *,
+        require_explicit_approval: bool = True,
+    ) -> None:
         self._store = store
+        self._require_explicit_approval = require_explicit_approval
 
     def execute(self, proposal: ActionProposal, gh: GitHubWriteClient) -> ActionResult:
         if proposal.kind != "merge":
@@ -113,7 +119,7 @@ class MergeAction:
                 reason="trusted constructor-injected store required (fail closed)",
             )
 
-        require_explicit = bool(payload.get("require_explicit_approval", True))
+        require_explicit = self._require_explicit_approval
         result = execute_merge(
             repo_full_name=str(payload["repo_full_name"]),
             job=job,

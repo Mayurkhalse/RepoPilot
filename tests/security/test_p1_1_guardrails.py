@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from core.ddb import InMemoryDynamoDBStore, item_key
+from core.ddb import InMemoryDynamoDBStore, ack_key, item_key
 from core.models import (
     ActionProposal,
     Classification,
@@ -119,10 +119,20 @@ def test_p1iv002_lock_release_failure_preserves_original_error_and_flags_uncerta
                     raise TimeoutError("ddb read timed out")
             return super().get_item(pk, sk, consistent_read=consistent_read)
 
-        def delete_item(self, pk: str, sk: str) -> None:
+        def delete_item(self, pk: str, sk: str, *, expected_job_id: str | None = None) -> None:
             raise OSError("ddb delete failed")
 
     store = _ReleaseFailStore()
+    ak_pk, ak_sk = ack_key("42", 9, "maintainer")
+    store.put_item(
+        {
+            "PK": ak_pk,
+            "SK": ak_sk,
+            "user": "maintainer",
+            "head_sha": "sha-ok",
+            "at": "2026-01-01T00:00:00+00:00",
+        }
+    )
     res = execute_merge(**inputs, gh_write=fake_gh, store=store)
     assert res.merged is False
     assert res.uncertain_outcome is True

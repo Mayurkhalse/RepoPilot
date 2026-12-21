@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
 
@@ -11,7 +12,18 @@ import pytest
 from core.ddb import InMemoryDynamoDBStore, ack_key
 from core.errors import AuthorizationError, ExternalServiceError
 from core.github_client import GitHubRESTClient
+from core.models import (
+    ActionProposal,
+    Classification,
+    Evidence,
+    FileChange,
+    MergeJob,
+    PRFacts,
+    RepoState,
+)
+from functions.merge_executor.handler import execute_merge
 from functions.session_control.handler import handle_slash_command, lambda_handler
+from plugins.actions.merge import MergeAction
 
 
 def _start_session(cfg: Any, store: InMemoryDynamoDBStore, object_store: Any, gh: Any) -> str:
@@ -258,3 +270,340 @@ def test_github_rest_client_get_pull_request_and_lambda_token_permissions(
         )
     assert resp["ok"] is True
     assert captured_perms == [{"metadata": "read", "pull_requests": "read"}]
+
+
+def _merge_inputs(example_config: Any, *, head_sha: str = "sha-ok") -> dict[str, Any]:
+    cfg = example_config.model_copy(deep=True)
+    cfg.merge_policy.enabled = True
+    return {
+        "repo_full_name": "org/repo",
+        "job": MergeJob(
+            job_id="j1",
+            repo_id="42",
+            pr_number=9,
+            verified_sha=head_sha,
+            veto_until=datetime.now(UTC),
+        ),
+        "facts": PRFacts(
+            number=9,
+            base_sha="base-0",
+            head_sha=head_sha,
+            files=[FileChange(filename="README.md", additions=2)],
+            additions=2,
+            trust_tier="trusted",
+            guard_verdict="clean",
+        ),
+        "cls": Classification(type="docs", size_tier="xs", risk_level="low"),
+        "cfg": cfg,
+        "state": RepoState(session_active=True),
+    }
+
+
+@pytest.mark.security
+def test_execute_merge_blocks_when_maintainer_ack_missing(
+    example_config: Any, ddb_store: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[Evidence(kind="ci", status="pass", head_sha="sha-ok")],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.allowed is False
+    assert res.decision.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+def test_execute_merge_blocks_when_maintainer_ack_is_for_older_sha(
+    example_config: Any, ddb_store: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-new")
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[
+            Evidence(kind="ci", status="pass", head_sha="sha-new"),
+            Evidence(kind="maintainer_ack", status="pass", head_sha="sha-old"),
+        ],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.allowed is False
+    assert res.decision.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+def test_execute_merge_blocks_when_maintainer_ack_status_is_fail(
+    example_config: Any, ddb_store: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[
+            Evidence(kind="ci", status="pass", head_sha="sha-ok"),
+            Evidence(kind="maintainer_ack", status="fail", head_sha="sha-ok"),
+        ],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.allowed is False
+    assert res.decision.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("payload_override", [False, True, None])
+def test_merge_action_ignores_payload_require_explicit_approval_override(
+    example_config: Any,
+    ddb_store: Any,
+    fake_gh: Any,
+    payload_override: bool | None,
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    payload: dict[str, Any] = {
+        "repo_full_name": inputs["repo_full_name"],
+        "job": inputs["job"],
+        "facts": inputs["facts"],
+        "classification": inputs["cls"],
+        "evidence": [Evidence(kind="ci", status="pass", head_sha="sha-ok")],
+        "config": inputs["cfg"],
+        "state": inputs["state"],
+    }
+    if payload_override is not None:
+        payload["require_explicit_approval"] = payload_override
+    proposal = ActionProposal(
+        kind="merge",
+        target="pr#9",
+        payload=payload,
+        source="untrusted",
+    )
+    result = MergeAction(store=ddb_store).execute(proposal, fake_gh)
+    assert result.executed is False
+    assert result.allowed is False
+    assert result.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("payload_override", [False, True, None])
+def test_merge_action_honors_trusted_constructor_approval_setting(
+    example_config: Any,
+    ddb_store: Any,
+    fake_gh: Any,
+    payload_override: bool | None,
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    payload: dict[str, Any] = {
+        "repo_full_name": inputs["repo_full_name"],
+        "job": inputs["job"],
+        "facts": inputs["facts"],
+        "classification": inputs["cls"],
+        "evidence": [Evidence(kind="ci", status="pass", head_sha="sha-ok")],
+        "config": inputs["cfg"],
+        "state": inputs["state"],
+    }
+    if payload_override is not None:
+        payload["require_explicit_approval"] = payload_override
+    proposal = ActionProposal(
+        kind="merge",
+        target="pr#9",
+        payload=payload,
+        source="trusted",
+    )
+    result = MergeAction(store=ddb_store, require_explicit_approval=False).execute(
+        proposal, fake_gh
+    )
+    assert result.executed is True
+    assert result.allowed is True
+    assert result.rule == "eligible"
+    assert fake_gh.merges == [("org/repo", 9, "sha-ok")]
+
+
+@pytest.mark.security
+def test_execute_merge_rejects_fabricated_evidence_without_persisted_ack(
+    example_config: Any, ddb_store: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[
+            Evidence(kind="ci", status="pass", head_sha="sha-ok"),
+            Evidence(kind="maintainer_ack", status="pass", head_sha="sha-ok"),
+        ],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.allowed is False
+    assert res.decision.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+def test_execute_merge_rejects_persisted_ack_for_older_sha(
+    example_config: Any, ddb_store: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-new")
+    pk, sk = ack_key("42", 9, "alice")
+    ddb_store.put_item(
+        {"PK": pk, "SK": sk, "user": "alice", "head_sha": "sha-old", "at": "2026-01-01T00:00:00Z"}
+    )
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[Evidence(kind="ci", status="pass", head_sha="sha-new")],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+def test_execute_merge_accepts_matching_persisted_ack_and_multi_maintainer_acks(
+    example_config: Any, ddb_store: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-new")
+    alice_pk, alice_sk = ack_key("42", 9, "alice")
+    bob_pk, bob_sk = ack_key("42", 9, "bob")
+    ddb_store.put_item(
+        {"PK": alice_pk, "SK": alice_sk, "user": "alice", "head_sha": "sha-old", "at": "t1"}
+    )
+    ddb_store.put_item(
+        {"PK": bob_pk, "SK": bob_sk, "user": "bob", "head_sha": "sha-new", "at": "t2"}
+    )
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[Evidence(kind="ci", status="pass", head_sha="sha-new")],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is True
+    assert res.decision.allowed is True
+    assert fake_gh.merges == [("org/repo", 9, "sha-new")]
+
+
+@pytest.mark.security
+@pytest.mark.parametrize("bad_user", ["", "   ", None])
+def test_execute_merge_rejects_persisted_ack_with_missing_or_empty_user(
+    example_config: Any, ddb_store: Any, fake_gh: Any, bad_user: str | None
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    pk, sk = ack_key("42", 9, "anon")
+    row: dict[str, Any] = {"PK": pk, "SK": sk, "head_sha": "sha-ok", "at": "t1"}
+    if bad_user is not None:
+        row["user"] = bad_user
+    ddb_store.put_item(row)
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[Evidence(kind="ci", status="pass", head_sha="sha-ok")],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=ddb_store,
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.rule == "explicit_approval_required"
+    assert fake_gh.merges == []
+
+
+@pytest.mark.security
+def test_execute_merge_fails_closed_on_ack_query_exception_and_uses_consistent_read(
+    example_config: Any, fake_gh: Any
+) -> None:
+    inputs = _merge_inputs(example_config, head_sha="sha-ok")
+    seen_calls: list[tuple[str, str, bool]] = []
+
+    class _FailQueryStore(InMemoryDynamoDBStore):
+        def query_prefix(
+            self, pk: str, sk_prefix: str, *, consistent_read: bool = False
+        ) -> list[dict[str, Any]]:
+            seen_calls.append((pk, sk_prefix, consistent_read))
+            raise RuntimeError("ddb query outage")
+
+    res = execute_merge(
+        repo_full_name=inputs["repo_full_name"],
+        job=inputs["job"],
+        facts=inputs["facts"],
+        cls=inputs["cls"],
+        evidence=[Evidence(kind="ci", status="pass", head_sha="sha-ok")],
+        cfg=inputs["cfg"],
+        state=inputs["state"],
+        gh_write=fake_gh,
+        store=_FailQueryStore(),
+        require_explicit_approval=True,
+    )
+    assert res.merged is False
+    assert res.decision.rule == "store_read_failed"
+    assert seen_calls == [("ITEM#42#PR#9", "ACK#", True)]
+    assert fake_gh.merges == []
+
+
+@pytest.mark.unit
+def test_boto_query_prefix_passes_consistent_read_across_pages() -> None:
+    from core.ddb import BotoDynamoDBStore
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeTable:
+        def query(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return {"Items": [{"PK": "p", "SK": "ACK#a"}], "LastEvaluatedKey": {"PK": "p"}}
+            return {"Items": [{"PK": "p", "SK": "ACK#b"}]}
+
+    class _FakeResource:
+        def Table(self, name: str) -> _FakeTable:
+            return _FakeTable()
+
+    store = BotoDynamoDBStore("tbl", resource=_FakeResource())
+    items = store.query_prefix("p", "ACK#", consistent_read=True)
+    assert len(items) == 2
+    assert len(calls) == 2
+    assert calls[0]["ConsistentRead"] is True
+    assert calls[1]["ConsistentRead"] is True
