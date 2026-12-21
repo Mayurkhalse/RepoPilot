@@ -149,6 +149,7 @@ def build_default_processor(
     from agent.state import AgentState
     from core.config import Config, HolidayModeConfig
     from core.ddb import verify_repo_installation_binding
+    from core.errors import AuthorizationError
     from core.github_client import GitHubRESTClient, mint_installation_token
     from core.models import ActionProposal, ActionResult, ItemContext
     from core.plugin_api import OutputGuard
@@ -190,25 +191,36 @@ def build_default_processor(
         def _session_invoker(payload: dict[str, Any]) -> dict[str, Any]:
             repo_id = str(payload["repo_id"])
             inst_id = int(payload["installation_id"])
-            verify_repo_installation_binding(store, repo_id, inst_id)
-            gh_read = _make_client(inst_id, {"metadata": "read", "pull_requests": "read"})
             try:
-                res = handle_slash_command(
+                verify_repo_installation_binding(store, repo_id, inst_id)
+                gh_read = _make_client(inst_id, {"metadata": "read", "pull_requests": "read"})
+                try:
+                    res = handle_slash_command(
+                        repo_id=repo_id,
+                        repo_full_name=str(payload["repo_full_name"]),
+                        sender_login=str(payload["sender_login"]),
+                        comment_body=str(payload["comment_body"]),
+                        item_number=int(payload["item_number"]),
+                        item_type=str(payload["item_type"]),
+                        head_sha=payload.get("head_sha"),
+                        config=config,
+                        store=store,
+                        object_store=object_store,
+                        gh_read=gh_read,
+                    )
+                    return {"ok": True, "handled": res.handled, "message": res.message}
+                finally:
+                    gh_read.close()
+            except AuthorizationError as exc:
+                log_event(
+                    _logger,
+                    30,
+                    "Session control authorization denied",
                     repo_id=repo_id,
-                    repo_full_name=str(payload["repo_full_name"]),
-                    sender_login=str(payload["sender_login"]),
-                    comment_body=str(payload["comment_body"]),
-                    item_number=int(payload["item_number"]),
-                    item_type=str(payload["item_type"]),
-                    head_sha=payload.get("head_sha"),
-                    config=config,
-                    store=store,
-                    object_store=object_store,
-                    gh_read=gh_read,
+                    installation_id=inst_id,
+                    error=str(exc),
                 )
-                return {"ok": True, "handled": res.handled, "message": res.message}
-            finally:
-                gh_read.close()
+                return {"ok": False, "error": "authorization_denied", "message": str(exc)}
 
         def _agent_invoker(
             state: AgentState, verdict: str, incident_level: int
@@ -255,7 +267,15 @@ def build_default_processor(
 
         def _gh_read_factory(repo_id: str, inst_id: int) -> Any:
             verify_repo_installation_binding(store, repo_id, inst_id)
-            return _make_client(inst_id, {"metadata": "read", "pull_requests": "read"})
+            return _make_client(
+                inst_id,
+                {
+                    "metadata": "read",
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read",
+                },
+            )
 
         deps = OrchestratorDependencies(
             config=config,

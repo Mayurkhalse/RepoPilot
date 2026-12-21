@@ -283,3 +283,223 @@ def test_worker_handles_failure_backoff_and_stale_ack() -> None:
     assert worker.run_once() is True
     assert q.failed == [(9, "RuntimeError")]
     assert q.acked == []
+
+
+@pytest.mark.integration
+def test_worker_session_invoker_denies_authorization_error_without_retry() -> None:
+    store = InMemoryDynamoDBStore()
+    objects = InMemoryObjectStore()
+    token_calls: list[dict[str, str]] = []
+
+    class _FakeTokenProvider:
+        def client(self, inst_id: int, *, permissions: dict[str, str]) -> Any:
+            token_calls.append(dict(permissions))
+            raise AssertionError("token must not be minted when repo binding is missing")
+
+    processor = build_default_processor(
+        store=store,
+        object_store=objects,
+        llm_client=None,
+        github_app_id="12345",
+        github_app_private_key="dummy-pem",
+        token_provider=_FakeTokenProvider(),
+    )
+    job = JobRecord(
+        id=5,
+        dedup_key="deliv-auth-deny",
+        group_key="42#issue#1",
+        payload={
+            "delivery_id": "deliv-auth-deny",
+            "event_name": "issue_comment",
+            "payload": {
+                "action": "created",
+                "repository": {"id": 42, "full_name": "org/repo", "default_branch": "main"},
+                "installation": {"id": 77},
+                "sender": {"login": "intruder"},
+                "issue": {"number": 1},
+                "comment": {"body": "/holiday on"},
+            },
+        },
+        status="running",
+        attempts=1,
+        max_attempts=5,
+        locked_by="w1",
+    )
+
+    class _Queue:
+        def __init__(self) -> None:
+            self._job: JobRecord | None = job
+            self.failed: list[tuple[int, str]] = []
+            self.acked: list[int] = []
+
+        def claim_next(self, *, worker_id: str, lease_seconds: int = 120) -> JobRecord | None:
+            j = self._job
+            self._job = None
+            return j
+
+        def fail_or_dlq(
+            self, *, job_id: int, worker_id: str, error: str, base_backoff_seconds: int = 10
+        ) -> str:
+            self.failed.append((job_id, error))
+            return "pending"
+
+        def ack(self, *, job_id: int, worker_id: str) -> bool:
+            self.acked.append(job_id)
+            return True
+
+    q = _Queue()
+    worker = DurableJobWorker(q, processor)  # type: ignore[arg-type]
+    assert worker.run_once() is True
+    assert q.acked == [5]
+    assert q.failed == []
+    assert token_calls == []
+    assert store.get_item(*active_session_key("42"), consistent_read=True) is None
+
+
+@pytest.mark.integration
+def test_worker_session_invoker_propagates_non_auth_errors_for_retry() -> None:
+    store = InMemoryDynamoDBStore()
+    persist_installation_binding(
+        store,
+        repo_id="42",
+        full_name="org/repo",
+        installation_id=77,
+    )
+
+    class _FailingTokenProvider:
+        def client(self, inst_id: int, *, permissions: dict[str, str]) -> Any:
+            raise ExternalServiceError("transient github outage")
+
+    processor = build_default_processor(
+        store=store,
+        object_store=InMemoryObjectStore(),
+        llm_client=None,
+        github_app_id="12345",
+        github_app_private_key="dummy-pem",
+        token_provider=_FailingTokenProvider(),
+    )
+    job = JobRecord(
+        id=6,
+        dedup_key="deliv-transient",
+        group_key="42#issue#1",
+        payload={
+            "delivery_id": "deliv-transient",
+            "event_name": "issue_comment",
+            "payload": {
+                "action": "created",
+                "repository": {"id": 42, "full_name": "org/repo", "default_branch": "main"},
+                "installation": {"id": 77},
+                "sender": {"login": "maintainer"},
+                "issue": {"number": 1},
+                "comment": {"body": "/holiday on"},
+            },
+        },
+        status="running",
+        attempts=1,
+        max_attempts=5,
+        locked_by="w1",
+    )
+
+    class _Queue:
+        def __init__(self) -> None:
+            self._job: JobRecord | None = job
+            self.failed: list[tuple[int, str]] = []
+            self.acked: list[int] = []
+
+        def claim_next(self, *, worker_id: str, lease_seconds: int = 120) -> JobRecord | None:
+            j = self._job
+            self._job = None
+            return j
+
+        def fail_or_dlq(
+            self, *, job_id: int, worker_id: str, error: str, base_backoff_seconds: int = 10
+        ) -> str:
+            self.failed.append((job_id, error))
+            return "pending"
+
+        def ack(self, *, job_id: int, worker_id: str) -> bool:
+            self.acked.append(job_id)
+            return True
+
+    q = _Queue()
+    worker = DurableJobWorker(q, processor)  # type: ignore[arg-type]
+    assert worker.run_once() is True
+    assert q.failed == [(6, "ExternalServiceError")]
+    assert q.acked == []
+
+
+@pytest.mark.integration
+def test_worker_pr_read_factory_requests_ci_read_permissions() -> None:
+    store = InMemoryDynamoDBStore()
+    persist_installation_binding(
+        store,
+        repo_id="42",
+        full_name="org/repo",
+        installation_id=77,
+    )
+    sess_pk, sess_sk = active_session_key("42")
+    store.put_item({"PK": sess_pk, "SK": sess_sk, "session_id": "sess-1"})
+
+    token_calls: list[dict[str, str]] = []
+
+    class _FakeGH:
+        def get_pr_files(self, repo_full_name: str, number: int) -> list[Any]:
+            return []
+
+        def get_combined_ci_status(self, repo_full_name: str, ref: str) -> str:
+            return "pass"
+
+        def post_comment(self, repo_full_name: str, number: int, body: str) -> dict[str, Any]:
+            return {"id": 1}
+
+        def close(self) -> None:
+            return None
+
+    class _FakeTokenProvider:
+        def client(self, inst_id: int, *, permissions: dict[str, str]) -> Any:
+            token_calls.append(dict(permissions))
+            return _FakeGH()
+
+    processor = build_default_processor(
+        store=store,
+        object_store=InMemoryObjectStore(),
+        llm_client=None,
+        github_app_id="12345",
+        github_app_private_key="dummy-pem",
+        token_provider=_FakeTokenProvider(),
+    )
+    job = JobRecord(
+        id=10,
+        dedup_key="deliv-pr-1",
+        group_key="42#pr#7",
+        payload={
+            "delivery_id": "deliv-pr-1",
+            "event_name": "pull_request",
+            "payload": {
+                "action": "opened",
+                "repository": {"id": 42, "full_name": "org/repo", "default_branch": "main"},
+                "installation": {"id": 77},
+                "sender": {"login": "contrib"},
+                "pull_request": {
+                    "number": 7,
+                    "title": "Add docs",
+                    "body": "Small docs update",
+                    "author_association": "CONTRIBUTOR",
+                    "base": {"sha": "a" * 40},
+                    "head": {"sha": "b" * 40},
+                },
+            },
+        },
+        status="running",
+        attempts=1,
+        max_attempts=5,
+        locked_by="w1",
+    )
+    processor(job)
+    assert token_calls[0] == {
+        "metadata": "read",
+        "pull_requests": "read",
+        "checks": "read",
+        "statuses": "read",
+    }
+    assert token_calls[1] == {"issues": "write", "pull_requests": "write"}
