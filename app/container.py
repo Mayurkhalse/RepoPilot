@@ -1,8 +1,8 @@
 """Centralized dependency composition layer for the FastAPI / Render backend.
 
-Creates and owns a single PostgreSQL pool, store, durable job queue, R2 object store,
+Creates and owns a single PostgreSQL pool, store, durable job queue, Neon Object Storage store,
 LLM/embedding client, GitHub installation-token provider, and background worker.
-Never falls back silently to AWS S3 when Cloudflare R2 is misconfigured.
+Never falls back silently to AWS S3 when Neon Object Storage is misconfigured.
 """
 
 from __future__ import annotations
@@ -21,12 +21,13 @@ from core.s3 import BotoS3Store
 
 
 def build_object_store(settings: AppSettings) -> BotoS3Store | None:
-    """Build Cloudflare R2 ObjectStore; fail closed on partial configuration."""
+    """Build Neon Object Storage adapter; fail closed on partial configuration."""
     fields = {
-        "R2_ENDPOINT_URL": settings.r2_endpoint_url,
-        "R2_BUCKET_NAME": settings.r2_bucket_name,
-        "R2_ACCESS_KEY_ID": settings.r2_access_key_id,
-        "R2_SECRET_ACCESS_KEY": settings.r2_secret_access_key,
+        "AWS_ENDPOINT_URL_S3": settings.object_storage_endpoint_url,
+        "AWS_ACCESS_KEY_ID": settings.object_storage_access_key_id,
+        "AWS_SECRET_ACCESS_KEY": settings.object_storage_secret_access_key,
+        "AWS_REGION": settings.object_storage_region,
+        "OBJECT_STORAGE_BUCKET_NAME": settings.object_storage_bucket_name,
     }
     present = [k for k, v in fields.items() if str(v).strip()]
     if not present:
@@ -34,13 +35,14 @@ def build_object_store(settings: AppSettings) -> BotoS3Store | None:
     missing = [k for k, v in fields.items() if not str(v).strip()]
     if missing:
         raise ExternalServiceError(
-            f"Incomplete Cloudflare R2 configuration; missing: {', '.join(missing)}"
+            f"Incomplete Neon Object Storage configuration; missing: {', '.join(missing)}"
         )
-    return BotoS3Store.for_r2(
-        bucket_name=settings.r2_bucket_name,
-        endpoint_url=settings.r2_endpoint_url,
-        access_key_id=settings.r2_access_key_id,
-        secret_access_key=settings.r2_secret_access_key,
+    return BotoS3Store.for_neon(
+        bucket_name=settings.object_storage_bucket_name,
+        endpoint_url=settings.object_storage_endpoint_url,
+        access_key_id=settings.object_storage_access_key_id,
+        secret_access_key=settings.object_storage_secret_access_key,
+        region_name=settings.object_storage_region,
     )
 
 

@@ -1,4 +1,4 @@
-"""Unit tests for free-deployment adapters (settings, Postgres, JobQueue, R2, Gemini, Worker)."""
+"""Unit tests for free-deployment adapters (settings, Postgres, Queue, Storage, Gemini, Worker)."""
 
 from __future__ import annotations
 
@@ -97,7 +97,11 @@ def test_app_settings_validates_required_production_vars() -> None:
     assert "GEMINI_API_KEY" in missing
     assert "GEMINI_CHAT_MODEL" in missing
     assert "GEMINI_EMBEDDING_MODEL" in missing
-    assert "R2_ENDPOINT_URL" in missing
+    assert "AWS_ENDPOINT_URL_S3" in missing
+    assert "AWS_ACCESS_KEY_ID" in missing
+    assert "AWS_SECRET_ACCESS_KEY" in missing
+    assert "AWS_REGION" in missing
+    assert "OBJECT_STORAGE_BUCKET_NAME" in missing
     with pytest.raises(ValueError, match="DATABASE_URL"):
         prod.validate_for_production()
 
@@ -204,33 +208,134 @@ class _FakeWorkerQueue:
 
 
 @pytest.mark.unit
-def test_r2_object_store_omits_aws_sse_header() -> None:
+def test_neon_object_store_put_get_content_type_and_errors() -> None:
+    calls: list[dict[str, Any]] = []
+    objects: dict[str, bytes] = {}
+
+    class _FakeBody:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+    class _NotFoundError(Exception):
+        response = {"Error": {"Code": "NoSuchKey"}}
+
+    class _FakeS3:
+        def __init__(self) -> None:
+            self.fail_next = False
+
+        def put_object(self, **kwargs: Any) -> None:
+            if self.fail_next:
+                raise RuntimeError("storage unavailable")
+            calls.append(kwargs)
+            objects[kwargs["Key"]] = kwargs["Body"]
+
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+            if self.fail_next:
+                raise RuntimeError("storage unavailable")
+            assert Bucket == "neon-bucket"
+            if Key not in objects:
+                raise _NotFoundError("not found")
+            return {"Body": _FakeBody(objects[Key])}
+
+    fake = _FakeS3()
+    store = BotoS3Store.for_neon(
+        bucket_name="neon-bucket",
+        endpoint_url="https://storage.example.neon.tech",
+        access_key_id="ak",
+        secret_access_key="sk",  # noqa: S106 - test dummy value
+        region_name="us-east-1",
+        client=fake,
+    )
+    store.put_text("config-snapshots/42/s1.json", '{"ok":true}', content_type="application/json")
+    assert len(calls) == 1
+    assert calls[0]["Bucket"] == "neon-bucket"
+    assert calls[0]["ContentType"] == "application/json"
+    assert "ServerSideEncryption" not in calls[0]
+    assert store.get_text("config-snapshots/42/s1.json") == '{"ok":true}'
+    assert store.get_text("missing.json") is None
+
+    fake.fail_next = True
+    with pytest.raises(ExternalServiceError, match="S3 put_object failed"):
+        store.put_text("config-snapshots/42/s2.json", "{}")
+    with pytest.raises(ExternalServiceError, match="S3 get_object failed"):
+        store.get_text("config-snapshots/42/s1.json")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("override", "expected_env"),
+    [
+        ({"bucket_name": ""}, "OBJECT_STORAGE_BUCKET_NAME"),
+        ({"endpoint_url": "   "}, "AWS_ENDPOINT_URL_S3"),
+        ({"access_key_id": ""}, "AWS_ACCESS_KEY_ID"),
+        ({"secret_access_key": ""}, "AWS_SECRET_ACCESS_KEY"),
+        ({"region_name": ""}, "AWS_REGION"),
+    ],
+)
+def test_neon_object_store_rejects_missing_required_fields(
+    override: dict[str, str], expected_env: str
+) -> None:
+    kwargs: dict[str, Any] = {
+        "bucket_name": "neon-bucket",
+        "endpoint_url": "https://storage.example.neon.tech",
+        "access_key_id": "ak",
+        "secret_access_key": "sk",
+        "region_name": "us-east-1",
+        "client": object(),
+    }
+    kwargs.update(override)
+    with pytest.raises(ExternalServiceError, match=expected_env):
+        BotoS3Store.for_neon(**kwargs)
+
+
+@pytest.mark.unit
+def test_neon_object_store_configures_boto3_path_style_and_checksum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def _fake_client(service: str, **kwargs: Any) -> object:
+        captured["service"] = service
+        captured.update(kwargs)
+        return object()
+
+    import boto3  # type: ignore[import-untyped]
+
+    monkeypatch.setattr(boto3, "client", _fake_client)
+
+    BotoS3Store.for_neon(
+        bucket_name="neon-bucket",
+        endpoint_url="https://storage.example.neon.tech",
+        access_key_id="ak-test",
+        secret_access_key="sk-test",  # noqa: S106 - test dummy value
+        region_name="us-east-1",
+    )
+
+    assert captured["service"] == "s3"
+    assert captured["endpoint_url"] == "https://storage.example.neon.tech"
+    assert captured["aws_access_key_id"] == "ak-test"
+    assert captured["aws_secret_access_key"] == "sk-test"  # noqa: S105 - test dummy value
+    assert captured["region_name"] == "us-east-1"
+    assert captured["config"].s3 == {"addressing_style": "path"}
+    assert captured["config"].request_checksum_calculation == "when_required"
+
+
+@pytest.mark.unit
+def test_aws_boto_s3_store_defaults_unchanged() -> None:
     calls: list[dict[str, Any]] = []
 
     class _FakeS3:
         def put_object(self, **kwargs: Any) -> None:
             calls.append(kwargs)
 
-    store = BotoS3Store.for_r2(
-        bucket_name="r2-bucket",
-        endpoint_url="https://acct.r2.cloudflarestorage.com",
-        access_key_id="ak",
-        secret_access_key="sk",  # noqa: S106 - test dummy value
-        client=_FakeS3(),
-    )
-    store.put_text("config-snapshots/42/s1.json", '{"ok":true}', content_type="application/json")
+    store = BotoS3Store("aws-bucket", client=_FakeS3())
+    store.put_text("digests/1.md", "# digest", content_type="text/markdown")
     assert len(calls) == 1
-    assert calls[0]["Bucket"] == "r2-bucket"
-    assert "ServerSideEncryption" not in calls[0]
-
-    with pytest.raises(ExternalServiceError, match="R2_BUCKET_NAME"):
-        BotoS3Store.for_r2(
-            bucket_name="",
-            endpoint_url="https://acct.r2.cloudflarestorage.com",
-            access_key_id="ak",
-            secret_access_key="sk",  # noqa: S106 - test dummy value
-            client=_FakeS3(),
-        )
+    assert calls[0]["Bucket"] == "aws-bucket"
+    assert calls[0]["ServerSideEncryption"] == "AES256"
 
 
 @pytest.mark.unit

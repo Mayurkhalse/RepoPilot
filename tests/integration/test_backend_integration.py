@@ -19,15 +19,18 @@ from core.s3 import InMemoryObjectStore
 
 
 @pytest.mark.integration
-def test_container_fails_closed_on_partial_r2_and_bad_llm_config() -> None:
-    partial_r2 = AppSettings(
+def test_container_fails_closed_on_partial_neon_storage_and_bad_llm_config() -> None:
+    empty_storage = AppSettings(_env_file=None, APP_ENV="development")  # type: ignore[call-arg]
+    assert build_object_store(empty_storage) is None
+
+    partial_storage = AppSettings(
         _env_file=None,  # type: ignore[call-arg]
         APP_ENV="development",
-        R2_ENDPOINT_URL="https://acct.r2.cloudflarestorage.com",
-        R2_BUCKET_NAME="bucket",
+        AWS_ENDPOINT_URL_S3="https://storage.example.neon.tech",
+        OBJECT_STORAGE_BUCKET_NAME="bucket",
     )
-    with pytest.raises(ExternalServiceError, match="Incomplete Cloudflare R2 configuration"):
-        build_object_store(partial_r2)
+    with pytest.raises(ExternalServiceError, match="Incomplete Neon Object Storage configuration"):
+        build_object_store(partial_storage)
 
     no_chat_model = AppSettings(
         _env_file=None,  # type: ignore[call-arg]
@@ -46,6 +49,41 @@ def test_container_fails_closed_on_partial_r2_and_bad_llm_config() -> None:
     )
     with pytest.raises(ExternalServiceError, match="Unsupported REPOPILOT_LLM_PROVIDER"):
         build_llm_client(bad_provider)
+
+
+@pytest.mark.integration
+def test_container_builds_neon_object_store_with_all_five_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def _fake_client(service: str, **kwargs: Any) -> object:
+        captured["service"] = service
+        captured.update(kwargs)
+        return object()
+
+    import boto3  # type: ignore[import-untyped]
+
+    monkeypatch.setattr(boto3, "client", _fake_client)
+
+    settings = AppSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        APP_ENV="development",
+        AWS_ENDPOINT_URL_S3="https://storage.example.neon.tech",
+        AWS_ACCESS_KEY_ID="ak-test",
+        AWS_SECRET_ACCESS_KEY="sk-test",  # noqa: S106 - test dummy value
+        AWS_REGION="us-east-1",
+        OBJECT_STORAGE_BUCKET_NAME="repopilot-bucket",
+    )
+    store = build_object_store(settings)
+    assert store is not None
+    assert captured["service"] == "s3"
+    assert captured["endpoint_url"] == "https://storage.example.neon.tech"
+    assert captured["aws_access_key_id"] == "ak-test"
+    assert captured["aws_secret_access_key"] == "sk-test"  # noqa: S105 - test dummy value
+    assert captured["region_name"] == "us-east-1"
+    assert captured["config"].s3 == {"addressing_style": "path"}
+    assert captured["config"].request_checksum_calculation == "when_required"
 
 
 @pytest.mark.integration

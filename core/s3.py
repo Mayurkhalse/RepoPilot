@@ -20,7 +20,7 @@ class ObjectStore(Protocol):
 
 
 class BotoS3Store:
-    """Production S3 / S3-compatible (Cloudflare R2) adapter backed by boto3."""
+    """Production S3 / S3-compatible (Neon Object Storage) adapter backed by boto3."""
 
     def __init__(
         self,
@@ -30,6 +30,7 @@ class BotoS3Store:
         endpoint_url: str | None = None,
         aws_access_key_id: str | None = None,
         aws_secret_access_key: str | None = None,
+        config: Any | None = None,
         sse: str | None = "AES256",
         client: Any | None = None,
     ) -> None:
@@ -49,34 +50,57 @@ class BotoS3Store:
                 kwargs["aws_access_key_id"] = aws_access_key_id
             if aws_secret_access_key:
                 kwargs["aws_secret_access_key"] = aws_secret_access_key
+            if config is not None:
+                kwargs["config"] = config
             client = boto3.client("s3", **kwargs)
         self._bucket = bucket_name
         self._sse = sse
         self._client = client
 
     @classmethod
-    def for_r2(
+    def for_neon(
         cls,
         *,
         bucket_name: str,
         endpoint_url: str,
         access_key_id: str,
         secret_access_key: str,
+        region_name: str,
         client: Any | None = None,
     ) -> BotoS3Store:
-        """Construct an S3-compatible store configured for Cloudflare R2."""
-        if not bucket_name or not endpoint_url:
-            raise ExternalServiceError("R2_BUCKET_NAME and R2_ENDPOINT_URL must be configured")
-        if not access_key_id or not secret_access_key:
+        """Construct an S3-compatible store configured for Neon Object Storage."""
+        required = {
+            "OBJECT_STORAGE_BUCKET_NAME": bucket_name,
+            "AWS_ENDPOINT_URL_S3": endpoint_url,
+            "AWS_ACCESS_KEY_ID": access_key_id,
+            "AWS_SECRET_ACCESS_KEY": secret_access_key,
+            "AWS_REGION": region_name,
+        }
+        missing = [name for name, val in required.items() if not str(val).strip()]
+        if missing:
             raise ExternalServiceError(
-                "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be configured"
+                f"Neon Object Storage configuration missing: {', '.join(missing)}"
+            )
+        config: Any | None = None
+        if client is None:
+            try:
+                from botocore.config import Config  # type: ignore[import-untyped]
+            except ImportError as exc:
+                raise ExternalServiceError(
+                    "botocore is required for BotoS3Store; "
+                    "install repopilot[aws] or repopilot[free]"
+                ) from exc
+            config = Config(
+                s3={"addressing_style": "path"},
+                request_checksum_calculation="when_required",
             )
         return cls(
-            bucket_name,
-            region_name="auto",
-            endpoint_url=endpoint_url,
-            aws_access_key_id=access_key_id,
-            aws_secret_access_key=secret_access_key,
+            bucket_name.strip(),
+            region_name=region_name.strip(),
+            endpoint_url=endpoint_url.strip(),
+            aws_access_key_id=access_key_id.strip(),
+            aws_secret_access_key=secret_access_key.strip(),
+            config=config,
             sse=None,
             client=client,
         )

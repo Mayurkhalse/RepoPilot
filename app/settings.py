@@ -25,11 +25,12 @@ class AppSettings(BaseSettings):
     db_pool_min_size: int = Field(default=1, ge=1, alias="DB_POOL_MIN_SIZE")
     db_pool_max_size: int = Field(default=5, ge=1, alias="DB_POOL_MAX_SIZE")
 
-    # Cloudflare R2 (S3-compatible)
-    r2_endpoint_url: str = Field(default="", alias="R2_ENDPOINT_URL")
-    r2_bucket_name: str = Field(default="", alias="R2_BUCKET_NAME")
-    r2_access_key_id: str = Field(default="", alias="R2_ACCESS_KEY_ID")
-    r2_secret_access_key: str = Field(default="", alias="R2_SECRET_ACCESS_KEY")
+    # Neon Object Storage (S3-compatible)
+    object_storage_endpoint_url: str = Field(default="", alias="AWS_ENDPOINT_URL_S3")
+    object_storage_access_key_id: str = Field(default="", alias="AWS_ACCESS_KEY_ID")
+    object_storage_secret_access_key: str = Field(default="", alias="AWS_SECRET_ACCESS_KEY")
+    object_storage_region: str = Field(default="", alias="AWS_REGION")
+    object_storage_bucket_name: str = Field(default="", alias="OBJECT_STORAGE_BUCKET_NAME")
 
     # LLM / Embeddings (independently configurable models)
     llm_provider: str = Field(default="gemini", alias="REPOPILOT_LLM_PROVIDER")
@@ -60,10 +61,11 @@ class AppSettings(BaseSettings):
         """Return names of missing required environment variables in production."""
         required = {
             "DATABASE_URL": self.database_url,
-            "R2_ENDPOINT_URL": self.r2_endpoint_url,
-            "R2_BUCKET_NAME": self.r2_bucket_name,
-            "R2_ACCESS_KEY_ID": self.r2_access_key_id,
-            "R2_SECRET_ACCESS_KEY": self.r2_secret_access_key,
+            "AWS_ENDPOINT_URL_S3": self.object_storage_endpoint_url,
+            "AWS_ACCESS_KEY_ID": self.object_storage_access_key_id,
+            "AWS_SECRET_ACCESS_KEY": self.object_storage_secret_access_key,
+            "AWS_REGION": self.object_storage_region,
+            "OBJECT_STORAGE_BUCKET_NAME": self.object_storage_bucket_name,
             "REPOPILOT_GITHUB_APP_ID": self.github_app_id,
             "GITHUB_APP_PRIVATE_KEY": self.github_app_private_key,
             "GITHUB_WEBHOOK_SECRET": self.github_webhook_secret,

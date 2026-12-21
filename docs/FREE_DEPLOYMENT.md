@@ -1,4 +1,4 @@
-# Free-Tier Deployment Guide (Render + Neon PostgreSQL + Cloudflare R2 + Gemini)
+# Free-Tier Deployment Guide (Render + Neon PostgreSQL + Neon Object Storage + Gemini)
 
 Branch: `free-deployment` (AWS SAM architecture remains preserved on `aws-deployment`).
 
@@ -6,7 +6,7 @@ Branch: `free-deployment` (AWS SAM architecture remains preserved on `aws-deploy
 
 - **Backend:** Single FastAPI service (`app/main.py`) hosted on Render free tier with an in-process durable worker (`app/worker.py`).
 - **Database:** Neon PostgreSQL (`db/schema.sql`, `core/postgres_store.py`) implementing the `DynamoDBStore` protocol plus a durable FIFO `jobs` queue (`core/job_queue.py`).
-- **Object Storage:** Cloudflare R2 via `BotoS3Store.for_r2(...)` (`core/s3.py`).
+- **Object Storage:** Neon Object Storage (S3-compatible) via `BotoS3Store.for_neon(...)` (`core/s3.py`).
 - **LLM & Embeddings:** Google Gemini REST API (`core/gemini_client.py`) with independently configurable chat and embedding models.
 - **Scheduling:** External cron / GitHub Actions calling `POST /internal/tick` with `Authorization: Bearer <INTERNAL_TICK_SECRET>`.
 - **Frontend:** Existing Vercel deployment (`frontend/`) remains unchanged.
@@ -20,15 +20,16 @@ Branch: `free-deployment` (AWS SAM architecture remains preserved on `aws-deploy
    psql "$DATABASE_URL" -f db/schema.sql
    ```
 
-## 3. Cloudflare R2 Setup
+## 3. Neon Object Storage Setup
 
-1. Create an R2 bucket (e.g., `repopilot-artifacts`).
-2. Create an R2 API token with **Object Read & Write** scoped to that bucket.
+1. Create a bucket in your Neon project (for example via `neon.ts` or the Neon Console).
+2. Create an S3-compatible credential scoped to your Neon branch.
 3. Configure:
-   - `R2_ENDPOINT_URL`: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`
-   - `R2_BUCKET_NAME`: your bucket name
-   - `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`: token credentials
-   - (`BotoS3Store.for_r2` automatically sets `region_name="auto"` and disables AWS-only `ServerSideEncryption` headers.)
+   - `AWS_ENDPOINT_URL_S3`: Neon Object Storage S3 endpoint URL
+   - `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`: S3-compatible credentials
+   - `AWS_REGION`: region reported by Neon Object Storage for the bucket
+   - `OBJECT_STORAGE_BUCKET_NAME`: your bucket name
+   - (`BotoS3Store.for_neon` explicitly requires all five settings, enables path-style addressing, sets `request_checksum_calculation="when_required"`, and disables AWS-only `ServerSideEncryption` headers.)
 
 ## 4. Google Gemini Setup
 
