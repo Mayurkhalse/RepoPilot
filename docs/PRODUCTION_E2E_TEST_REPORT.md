@@ -104,5 +104,26 @@
    - **CI webhook queueing without active session — FIXED (`app/main.py`):** `check_run`, `check_suite`, and `workflow_run` are now queued even when `ACTIVE_SESSION` is absent so `_handle_ci_event()` can record passive verification evidence (no autonomous actions run outside an active session). Ordinary `pull_request` / `issues` events remain dropped when inactive. Covered by `test_ci_events_queued_without_active_session_while_pr_dropped`.
    - **Concurrent `/holiday on` race — FIXED (`functions/session_control/handler.py`):** `ACTIVE_SESSION` pointer now uses `if_not_exists=True`; losing concurrent calls delete their unused `SESSION#` record and return the winning session ID. Covered by `test_concurrent_holiday_on_leaves_single_consistent_session`.
 4. **Render recovery:**
-   - Warm `/healthz` latency: **`321 ms`, `304 ms`, `116 ms`** (all `200`, `db='ok'`, `worker_running=True`).
+   - Warm `/healthz` latency: **`321 ms`, `304 ms`, `116 ms`**, post-`13e3cdd` **`292 ms`** (all `200`, `db='ok'`, `worker_running=True`).
    - Cold-start / service-restart: **BLOCKED** (not restarting production without explicit approval).
+
+---
+
+## 6. Post-Deployment Live Verification — Commit `13e3cdd` (2026-12-22)
+
+**Result: ALL DEPLOYED `13e3cdd` BEHAVIORS LIVE-VERIFIED PASS — 12/12 new jobs (`51`–`62`) `done`, attempt `1/5`, `last_error=None`, `contents: read`, zero merges.**
+
+- **Deployment & health:** `origin/free-deployment=13e3cdd`; `GET /healthz` → `200` (`292 ms`, `Date: Mon, 21 Dec 2026 19:20:48 GMT`, `{'status': 'ok', 'db': 'ok', 'worker_running': True, 'env': 'production'}`). Commit SHA is not exposed by `/healthz`, so `13e3cdd` is confirmed behaviorally by both passive CI queueing without an active session and `/holiday on` idempotency below.
+- **CI webhooks without active session (PR #6, `e2e/verify-13e3cdd-20261222`, `headSha=e85b1ad213f8c8e250eaae618eda2c271d089d2f`, closed unmerged & branch deleted):**
+  - Actions run `50879378104` (`RepoPilot Verify 13e3cdd`: `pass-check` + `fail-check`) completed `failure`.
+  - **8/8 CI jobs queued & processed (`done`, `1/5`, `last_error=None`) with `ACTIVE_SESSION` absent:**
+    - `51` (`ade569ee...`, `workflow_run.requested`), `52` (`ae4301f8...`, `check_run.created`), `53` (`ae489014...`, `check_run.created`), `54` (`b2b0bec4...`, `workflow_run.in_progress`), `55` (`b49601fe...`, `check_run.completed`, `failure`), `56` (`b8357f56...`, `workflow_run.completed`), `57` (`b8287b44...`, `check_run.completed`, `success`), `58` (`b82f9f32...`, `check_suite.completed`).
+  - **Persisted passive CI evidence:** `ITEM#1504745696#PR#6 / VERIFY#ci#e85b1ad213f8c8e250eaae618eda2c271d089d2f` (`status='fail'`, `source='check_suite'`).
+  - **Ordinary `pull_request.opened` dropped** (0 `pull_request` jobs created) and **0 RepoPilot comments** posted on PR #6 (only CodeRabbit).
+- **Holiday session idempotency (`Mayurkhalse/repopilot-test#1`, Jobs `59`–`62`):**
+  - `59` (`c62a609a...`, `/holiday on`): `done`, `1/5` → created `SESSION#01MAD0V8CCGERB30VGMRDXBVSP`.
+  - `60` (`ca23957c...`, repeated `/holiday on`): `done`, `1/5` → **no duplicate session created**.
+  - `61` (`ce5b8460...`, `/holiday off`): `done`, `1/5` → ended `SESSION#01MAD0V8CCGERB30VGMRDXBVSP` (`2026-12-21T19:22:07.796186+00:00`) and cleared `ACTIVE_SESSION`.
+  - `62` (`d1a97e10...`, repeated `/holiday off`): `done`, `1/5` → clean no-op.
+  - Only historical pre-`13e3cdd` orphaned row `SESSION#01MACZMSC35X4XSKJ9SJYS7F9S` remains untouched per safety rules.
+- **Security & final DB counts:** `APP_PERMS` includes `contents: read` (not `write`), `MergeExecutor` remains unwired, `jobs` totals: `done=54`, `dead=1` (unchanged historical `job 5`).

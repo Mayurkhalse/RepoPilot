@@ -50,6 +50,40 @@ class MergeExecutionResult:
     uncertain_outcome: bool = False
 
 
+_APPROVER_WRITE_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+
+
+def _verify_approver_permissions(
+    gh_read: GitHubReadClient,
+    repo_full_name: str,
+    approvers: list[str],
+) -> tuple[bool, str | None, str | None]:
+    """Verify at least one persisted approver currently has repository write permission."""
+    saw_api_error = False
+    for login in approvers:
+        try:
+            raw_perm = gh_read.get_user_permission(repo_full_name, login)
+        except Exception:  # noqa: BLE001 - fail closed on GitHub API failure
+            saw_api_error = True
+            continue
+        if not isinstance(raw_perm, str) or not raw_perm.strip():
+            saw_api_error = True
+            continue
+        if raw_perm.strip().lower() in _APPROVER_WRITE_PERMISSIONS:
+            return True, None, None
+    if saw_api_error:
+        return (
+            False,
+            "approver_permission_check_failed",
+            "unable to verify current write permission for persisted approver(s)",
+        )
+    return (
+        False,
+        "approver_permission_revoked",
+        "no persisted approver currently holds repository write permission",
+    )
+
+
 def _release_lock_safely(
     store: DynamoDBStore,
     lock_pk: str,
@@ -410,6 +444,7 @@ def execute_merge(
     state: RepoState,
     gh_write: GitHubWriteClient | None,
     gh_write_factory: Callable[[], GitHubWriteClient] | None = None,
+    gh_read: GitHubReadClient | None = None,
     require_explicit_approval: bool = True,
     require_session_record: bool = False,
     store: DynamoDBStore | None = None,
@@ -512,13 +547,21 @@ def execute_merge(
                     reason=f"failed to read persisted approvals ({type(exc).__name__})",
                 ),
             )
-        has_valid_ack = any(
-            isinstance(row, dict)
-            and bool(str(row.get("user") or "").strip())
-            and str(row.get("head_sha") or "").strip() == facts.head_sha
-            for row in ack_rows
-        )
-        if not has_valid_ack:
+        matching_approvers: list[str] = []
+        seen_approvers: set[str] = set()
+        for row in ack_rows:
+            if not isinstance(row, dict):
+                continue
+            user = str(row.get("user") or "").strip()
+            if not user:
+                continue
+            if str(row.get("head_sha") or "").strip() != facts.head_sha:
+                continue
+            key = user.lower()
+            if key not in seen_approvers:
+                seen_approvers.add(key)
+                matching_approvers.append(user)
+        if not matching_approvers:
             return MergeExecutionResult(
                 merged=False,
                 decision=Decision(
@@ -527,6 +570,19 @@ def execute_merge(
                     reason="initial release requires persisted maintainer ACK on current head SHA",
                 ),
             )
+        if gh_read is not None:
+            perm_ok, perm_rule, perm_reason = _verify_approver_permissions(
+                gh_read, repo_full_name, matching_approvers
+            )
+            if not perm_ok:
+                return MergeExecutionResult(
+                    merged=False,
+                    decision=Decision(
+                        allowed=False,
+                        rule=perm_rule or "approver_permission_revoked",
+                        reason=perm_reason or "approver permission verification failed",
+                    ),
+                )
 
     if gh_write is None and gh_write_factory is None:
         return MergeExecutionResult(
@@ -865,45 +921,45 @@ def lambda_handler(event: dict[str, object], context: object) -> dict[str, objec
                 cfg=trusted_cfg,
             )
         )
+        if trusted_facts is None or trusted_cls is None:
+            return {
+                "ok": True,
+                "merged": False,
+                "rule": recon_rule or "trusted_inputs_unavailable",
+                "reason": recon_reason or "unable to reconstruct trusted PR inputs",
+                "merge_commit_sha": None,
+            }
+
+        def _make_write_client() -> GitHubWriteClient:
+            write_token = mint_installation_token(
+                settings.github_app_id,
+                private_key_pem,
+                installation_id,
+                permissions={
+                    "contents": "write",
+                    "pull_requests": "write",
+                    "metadata": "read",
+                },
+            )
+            return GitHubRESTClient(write_token)
+
+        res = execute_merge(
+            repo_full_name=trusted_full_name,
+            job=job_model,
+            facts=trusted_facts,
+            cls=trusted_cls,
+            evidence=trusted_evidence,
+            cfg=trusted_cfg,
+            state=trusted_state,
+            gh_write=None,
+            gh_write_factory=_make_write_client,
+            gh_read=gh_read,
+            require_explicit_approval=settings.require_explicit_merge_approval,
+            require_session_record=True,
+            store=store,
+        )
     finally:
         gh_read.close()
-
-    if trusted_facts is None or trusted_cls is None:
-        return {
-            "ok": True,
-            "merged": False,
-            "rule": recon_rule or "trusted_inputs_unavailable",
-            "reason": recon_reason or "unable to reconstruct trusted PR inputs",
-            "merge_commit_sha": None,
-        }
-
-    def _make_write_client() -> GitHubWriteClient:
-        write_token = mint_installation_token(
-            settings.github_app_id,
-            private_key_pem,
-            installation_id,
-            permissions={
-                "contents": "write",
-                "pull_requests": "write",
-                "metadata": "read",
-            },
-        )
-        return GitHubRESTClient(write_token)
-
-    res = execute_merge(
-        repo_full_name=trusted_full_name,
-        job=job_model,
-        facts=trusted_facts,
-        cls=trusted_cls,
-        evidence=trusted_evidence,
-        cfg=trusted_cfg,
-        state=trusted_state,
-        gh_write=None,
-        gh_write_factory=_make_write_client,
-        require_explicit_approval=settings.require_explicit_merge_approval,
-        require_session_record=True,
-        store=store,
-    )
     return {
         "ok": True,
         "merged": res.merged,
