@@ -1,96 +1,86 @@
 # RepoPilot — Production E2E Test Report
 
-**Branch:** `free-deployment` (HEAD `6eba42a` + uncommitted Phase A fixes & E2E tests)
+**Branch:** `free-deployment` (`74dacdd` deployed & live-verified)
 **Production backend:** `https://repopilot-mff0.onrender.com`
 **Test repository:** `Mayurkhalse/repopilot-test` (`repo_id=1504745696`, `installation_id=195347237`)
-**Report updated:** 2026-12-21
-**Safety note:** Zero secrets, private keys, tokens, or connection strings appear in this report. No production database rows, Render settings, or GitHub App permissions were modified. No PR was merged.
+**Report updated:** 2026-12-22
+**Safety note:** Zero secrets, private keys, tokens, or connection strings appear in this report. No PR was merged. No production config or GitHub App permissions were modified during testing.
 
 ---
 
-## 1. Executive Summary
+## 1. Overall Integration Matrix
 
-| Status | Count | Notes |
-|---|---|---|
-| **PASS** (historical production baseline + Milestone 1) | 19 | Infra, GitHub App, Holiday lifecycle, PR #3 (`opened`, `synchronize`, `closed` — 15/15 jobs `done` on attempt `1/5`), Session deactivation (`job_id=23`) |
-| **PASS** (newly verified — Phase A fixes, E2E automation, M1–M4 security, read-only live smoke) | 10 | `266 passed, 1 deselected` in default pytest + `1 passed` in `-m live` smoke |
-| **FAIL** | 0 | All executed tests pass |
-| **BLOCKED** | 2 | Live deployment of Phase A fixes (needs user approval to commit/push); legacy `MergeExecutor` production wiring (intentionally disabled) |
-| **NOT TESTED** | 3 | Disposable local Postgres crash/restart fault injection; live CI workflow failure/pending checks on `repopilot-test`; live `repopilot-test` verification of Phase A fixes after deploy |
-
-**Merge Execution Verdict (Phase K):**
-`MERGE EXECUTION NOT WIRED INTO PRODUCTION WORKER`
-
----
-
-## 2. Historical Production Baseline (Previously Verified — Not Re-run)
-
-| Test ID | Feature | Delivery / Job ID | Status | Attempts / Error | Evidence |
-|---|---|---|---|---|---|
-| BASE-01 | Render startup & `GET /healthz` | N/A | **PASS** | N/A | `{"status":"ok","db":"ok","worker_running":true,"env":"production"}` |
-| BASE-02 | Neon PostgreSQL connectivity & `db/schema.sql` (`0001_initial_free_deployment`) | N/A | **PASS** | N/A | `counters`, `jobs`, `kv_items`, `schema_migrations` verified |
-| BASE-03 | Neon Object Storage Put / Get / Delete | N/A | **PASS** | N/A | Temp object round-trip & deletion verified |
-| BASE-04 | Gemini JSON generation (`gemini-3.5-flash-lite`) | N/A | **PASS** | 1 attempt, 947 ms | Live `GeminiLLMClient.invoke_json()` |
-| BASE-05 | Gemini embeddings (`gemini-embedding-2`) | N/A | **PASS** | 1 attempt, 3072 dims | Live `GeminiLLMClient.embed()` |
-| BASE-06 | GitHub App JWT, installation lookup, `statuses: read` token mint | N/A | **PASS** | HTTP 200 / 201 | Verified on App & installation `195347237` |
-| BASE-07 | Repository installation binding (`REPO#1504745696 / META`) | N/A | **PASS** | N/A | Active in Neon `kv_items` |
-| BASE-08 | Initial `/holiday on` & `/holiday off` | `7bc16cf8...` / Job `6`, `612bbef6...` / Job `7` | **PASS** | `1/5`, `None` | Session created & cleanly ended |
-| BASE-09 | Historical pre-bootstrap failure (preserved in DLQ) | `06e6321c...` / Job `5` | **INFO** | `5/5`, `dead`, `AuthorizationError` | Left untouched per safety rules |
+| Component | Connectivity | Functional Test | Failure / Recovery | Result |
+|---|---|---|---|---|
+| **Render** | **PASS** (`/healthz` 200, `env=production`) | **PASS** (worker active, jobs `24`–`41` processed) | **PARTIAL** (cold-start/restart not fault-injected) | **PASS** |
+| **PostgreSQL (Neon)** | **PASS** (`neondb`, PG 18.7) | **PASS** (schema, store, queue, verdicts, sessions) | **PASS** (rollback, dedup, stale lease recovery verified live) | **PASS** |
+| **Object Storage (Neon S3)** | **PASS** (`ap-southeast-1`) | **PASS** (put, get, list prefix, delete, gone check) | **PASS** (local `AccessDenied` / `NoSuchKey` tests) | **PASS** |
+| **Gemini Chat (`gemini-3.5-flash-lite`)** | **PASS** (HTTP 200) | **PASS** (live JSON probe + PR #3/#4 summaries) | **PASS** (local 401/500/empty/non-JSON/timeout/secret-redaction) | **PASS** |
+| **Gemini Embeddings (`gemini-embedding-2`)** | **PASS** (HTTP 200) | **PASS** (live 3072-dim float vector) | **PASS** (local empty-embedding rejection test) | **PASS** |
+| **GitHub App Auth** | **PASS** (JWT, `/app`) | **PASS** (`repopilotdev-rbac`, scoped token mint 201) | **PASS** (token cache isolation tested) | **PASS** |
+| **GitHub Installation** | **PASS** (`195347237`) | **PASS** (`REPO#1504745696 / META` binding active) | **PARTIAL** (revoked/suspended not tested live) | **PASS** |
+| **GitHub API Permissions** | **PASS** | **PASS** (`metadata/pull_requests/checks/statuses: read`, `issues/pull_requests: write`) | **BLOCKED** for merge (`contents: write` intentionally absent) | **PASS** (non-merge) |
+| **Webhooks** | **PASS** (live GitHub → Render) | **PASS** (HMAC, dedup, header/JSON checks) | **PASS** (`test_webhook_e2e.py` matrix) | **PASS** |
+| **Durable Queue** | **PASS** | **PASS** (FIFO, group isolation, atomic webhook enqueue) | **PASS** (wrong-owner ack reject, retry→DLQ, stale lease reclaim live) | **PASS** |
+| **Worker** | **PASS** (`worker_running=true`) | **PASS** (jobs `6`–`41` all `done`, `1/5`) | **PASS** (stale ack skip, `AuthorizationError` deny, non-auth retry) | **PASS** |
+| **PR Workflows** | **PASS** | **PASS** (PR #3 & #4: `opened`, `edited`, `synchronize`, `reopened`, `closed`) | **PARTIAL** (`converted_to_draft`/`ready_for_review` unit-tested only) | **PASS** |
+| **Issue Workflows** | **PASS** | **PASS** (`/holiday on`, `/holiday off`, issue #1 comments) | **NOT TESTED** (live invalid/unauthorized issue commands) | **PARTIAL** |
+| **Commands & Sessions** | **PASS** | **PASS** (`SESSION#01MACYA1...` created & ended cleanly) | **PASS** (missing binding fail-closed + `AuthorizationError` ack) | **PASS** |
+| **Notifications / Comments** | **PASS** | **PASS** (exactly 3 PR #4 summaries posted, 0 duplicates) | **PASS** (self-bot ignored, external bot screened) | **PASS** |
+| **Security Gates (M1–M4 + A1–A4)** | **PASS** | **PASS** (all security suites + live A1–A4 on PR #4) | **PASS** (fail-closed verified across tests) | **PASS** |
+| **Merge Protection** | **N/A** | **PASS** (no test PR merged; `merge_policy.enabled=false`) | **`MERGE EXECUTION NOT WIRED INTO PRODUCTION WORKER`** | **BLOCKED** (by design) |
 
 ---
 
-## 3. Milestone 1 Production Evidence (PR #3 on `Mayurkhalse/repopilot-test`)
+## 2. Live Execution Evidence (2026-12-22)
 
-- **Session activated:** Job `8` (`ad6755cc-fd5f-11f1-8c15-e162f5ce20c1`), `done`, `1/5`, `SESSION#01MACRKVBXHGXJ7Q3G2N1TANC7`.
-- **PR #3 `opened`:** Job `10` (`c348eb26-fd5f-11f1-82d1-567d508b79c5`), `done`, `1/5`, `head_sha=63d70f0d0538746381b75bbd650e5f860920bae3`, verdict `clean` (`0.0`, `trusted`), classified `docs (xs, risk=low)`, policy `deny` (`merge_policy.enabled is false`), Gemini summary posted.
-- **PR #3 `synchronize`:** Job `17` (`eb6d65f0-fd5f-11f1-8011-a5dd897674b3`), `done`, `1/5`, `head_sha=27900f002c54951cced93cfaf797577cf8ed11bd`, verdict `clean` (`0.32`, `trusted`), classified `docs (xs, risk=low)`, Gemini summary posted.
-- **PR #3 `closed` (without merge):** Job `20` (`f4998154-fd5f-11f1-8f59-3756d97f62ed`), `done`, `1/5`, `head_sha=27900f002c54951cced93cfaf797577cf8ed11bd`.
-- **Other events during PR #3:** Jobs `9, 11–16, 18–19, 21–22` — all `done`, `1/5`, `last_error=None`.
-- **Campaign session deactivated:** `/holiday off` → Job `23` (`a79bec2e-fd60-11f1-9e90-57c7665f0a74`), `done`, `1/5`, `last_error=None`; `ACTIVE_SESSION` removed; `SESSION#01MACRKVBXHGXJ7Q3G2N1TANC7` marked `ended` (`2026-12-21T17:05:01.988569+00:00`).
+### Connectivity & Queue Reliability Matrix (Live against Neon, S3, Gemini, GitHub)
+- `RENDER_HEALTHZ`: `200 {'status': 'ok', 'db': 'ok', 'worker_running': True, 'env': 'production'}`
+- `PG_ROLLBACK`: **PASS**
+- `PG_ENQUEUE_DEDUP`: **PASS**
+- `PG_FIFO_GROUP_ISOLATION`: **PASS** (2nd job in group A blocked while 1st running; group B claimed concurrently)
+- `PG_WRONG_OWNER_ACK_REJECTED`: **PASS**
+- `PG_RETRY_TO_DLQ`: **PASS** (`pending` → retry → `dead` at `max_attempts=2`)
+- `PG_STALE_LEASE_RECOVERY`: **PASS** (`{'requeued': 1, 'dead': 0}`)
+- `PG_CLEANUP`: **PASS** (strictly test-prefixed rows removed)
+- `NEON_S3_PUT_GET_LIST_DELETE`: **PASS** (`_e2e_campaign/<uuid>/probe.json`)
+- `GEMINI_LIVE_CHAT_JSON`: **PASS** (`{'ok': True, 'kind': 'e2e'}`)
+- `GEMINI_LIVE_EMBED`: **PASS** (`{'dims': 3072}`)
+- `GH_APP_PR_READ`: **PASS** (`{'pr': 4, 'state': 'closed', 'files': 1, 'ci': 'pass'}`)
 
----
+### Post-Deployment Phase A Live Verification (PR #4 — Commit `74dacdd`)
+- **18/18 jobs (`24`–`41`) `done`, attempt `1/5`, `last_error=None`, `mergedAt=None`.**
+- `opened` (`26`, `a3d03994...`), `edited` by `Mayurkhalse` (`28`, `ab3fc7da...` — clean/trusted, no comment), `edited` by `coderabbitai[bot]` (`30`, `ad383040...` — suspicious/new, no comment), `synchronize` (`33`, `b2d7a9cc...`), `closed` #1 (`36`, `b9035404...` — `CLOSED`, no comment), `reopened` (`38`, `beb94728...`), `closed` #2 (`40`, `c5930386...` — `CLOSED`, no comment).
+- Self-bot `repopilotdev-rbac[bot]` comments (`29, 35, 39`): **0 `guard_screened` events, 0 `VERDICT#` rows**.
+- External bot `coderabbitai[bot]` comments (`27, 31, 34, 37`): all 4 screened as `suspicious` (`0.47`, `new`).
+- Canonical key casing: **9/9** PR #4 verdicts under `ITEM#1504745696#PR#4`, **0** under lowercase `ITEM#1504745696#pr#4`.
+- Session cleanup: `/holiday off` → Job `41` (`d28496ae-fd6d-11f1-916d-8cf0d012b410`, `done`, `1/5`), `ACTIVE_SESSION` removed, `SESSION#01MACYA1NRJ80X14XWN396A72N` marked `ended`.
 
-## 4. Phase A — Four Milestone 1 Production Findings (Fixed & Verified Locally)
-
-| ID | Severity | Finding & Root Cause | Minimal Fix Applied | Regression Test | Remaining Action |
-|---|---|---|---|---|---|
-| **A1** | Medium | `pull_request.edited` & `closed` triggered full re-classification & duplicate Gemini summaries (`orchestrator.py`) | Explicit `_PR_SCREEN_ACTIONS = {"opened", "synchronize", "reopened", "ready_for_review"}`; `closed`/`converted_to_draft` update state only; `edited` screens without re-summarizing; unknown actions ignored | `tests/e2e/test_phase_a_regressions.py` (`test_a1_*`) | Deploy to Render after approval |
-| **A2** | Low–Medium | RepoPilot screened its own `repopilotdev-rbac[bot]` comments (Jobs `12, 15, 19, 22`) | Added `bot_login` (`REPOPILOT_BOT_LOGIN`) to `AppSettings` / `OrchestratorDependencies`; ignores only exact self-bot login on `issue_comment` (external bots like `coderabbitai[bot]` still screened) | `tests/e2e/test_phase_a_regressions.py` (`test_a2_*`) | Set `REPOPILOT_BOT_LOGIN=repopilotdev-rbac[bot]` in Render when deploying |
-| **A3** | Medium | `verdict_key()` wrote lowercase `ITEM#{repo}#pr#{num}` while `ack_key`/`merge_job_key` used uppercase `PR` | Normalized `pr` → `PR` in `core/ddb.py:verdict_key()`; added legacy lowercase read fallback in `functions/merge_executor/handler.py:_load_latest_guard_verdict()` | `tests/e2e/test_phase_a_regressions.py` (`test_a3_*`) | No DB migration needed |
-| **A4** | **High** (security) | `normalise_webhook_event()` inherited PR/issue author's `author_association` for different editors (e.g., CodeRabbit body edit attributed `trusted`) | Attribute `sender_association` only when `sender.login` matches author login (case-insensitive, both non-empty); otherwise fail closed to `"NONE"`. Comments never inherit issue/PR author association. | `tests/e2e/test_phase_a_regressions.py` (`test_a4_*`) | Deploy to Render after approval |
-
----
-
-## 5. New Reusable E2E Automation & Validation Results
-
-**Created:**
-- `tests/e2e/test_phase_a_regressions.py` — A1–A4 regression tests.
-- `tests/e2e/test_webhook_e2e.py` — FastAPI HTTP webhook HMAC, header validation, malformed JSON, unsupported event, duplicate dedupe, and `/internal/tick` bearer auth matrix.
-- `tests/e2e/test_production_smoke.py` — `@pytest.mark.live` read-only `/healthz` smoke test.
-- `docs/TESTING_GUIDE.md` — documented local, security, E2E, integration, and live smoke commands.
-
-**Executed Validation (all passing):**
-- `.\.venv\Scripts\python.exe -m pytest -q` → **`266 passed, 1 deselected in 4.51s`**
-- `.\.venv\Scripts\python.exe -m pytest -m live tests/e2e/test_production_smoke.py -v` → **`1 passed in 0.70s`**
-- `.\.venv\Scripts\ruff.exe check core agent plugins functions scripts tests app` → **`All checks passed!`**
-- `.\.venv\Scripts\ruff.exe format --check core agent plugins functions scripts tests app` → **`105 files already formatted`**
-- `.\.venv\Scripts\mypy.exe core agent plugins functions scripts app` → **`Success: no issues found in 76 source files`**
+### Historical Baseline (Preserved)
+- Milestone 1 PR #3 (`jobs 8–22`, all `done`, `1/5`), `/holiday on`/`off` (`jobs 6–7`, `23`), pre-bootstrap `job 5` (`dead`, `5/5`, `AuthorizationError` — untouched).
 
 ---
 
-## 6. Merge Execution Readiness (Phase K)
+## 3. Automated Test Suite & New Reusable Runner
 
-- **`MERGE EXECUTION NOT WIRED INTO PRODUCTION WORKER`**
-- `app/worker.py` explicitly excludes `execute_merge()`.
-- `functions/merge_executor/handler.py` retains all M1–M4 security invariants (172/172 security + adapter tests passing locally).
-- Do not wire or enable automated merging until Phase A fixes are deployed and re-verified live on `repopilot-test`, and a dedicated merge-wiring review is approved.
+- **New tests/runner:**
+  - `tests/e2e/test_failure_recovery.py` (object storage, Gemini 401/500/empty/non-JSON/timeout/secret-redaction, worker stale-lease ack skip)
+  - `tests/e2e/run_e2e.py` (opt-in JSON runner: `local`, `security`, `smoke`, `all`)
+- **Validation outputs:**
+  - `.\.venv\Scripts\python.exe -m pytest -q` → **`276 passed, 1 deselected in 8.28s`**
+  - `.\.venv\Scripts\python.exe tests/e2e/run_e2e.py local` → **`28 passed, 1 deselected in 4.39s`**
+  - `.\.venv\Scripts\ruff.exe format --check core agent plugins functions scripts tests app` → **`107 files already formatted`**
+  - `.\.venv\Scripts\mypy.exe core agent plugins functions scripts app` → **`Success: no issues found in 76 source files`**
 
 ---
 
-## 7. Prioritized Next Actions
+## 4. Verdict & Remaining Gaps
 
-1. Review & approve committing/pushing Phase A fixes (`core/ddb.py`, `functions/event_processor/handler.py`, `functions/event_processor/orchestrator.py`, `functions/merge_executor/handler.py`, `app/settings.py`, `app/container.py`, `app/worker.py`), `tests/e2e/`, and updated docs.
-2. Set optional `REPOPILOT_BOT_LOGIN=repopilotdev-rbac[bot]` on Render so self-authored bot comments are skipped automatically.
-3. Re-run a quick live PR check on `repopilot-test` after deploy to verify A1–A4 in production.
-4. Schedule a disposable local PostgreSQL failure-injection run for worker crash/restart mid-lease recovery (Phase F).
-5. Keep `MergeExecutor` unwired until explicitly approved.
+**Overall Verdict: Connected & Working End-to-End (Non-Merge Scope)** — Render, Neon PostgreSQL, Neon Object Storage, Gemini (`gemini-3.5-flash-lite` + `gemini-embedding-2`), GitHub App auth/permissions, webhooks, durable queue, worker, holiday sessions, PR screening, and A1–A4 security hardening all work live against production.
+
+**Remaining gaps (intentional or not yet executed live):**
+1. `MERGE EXECUTION NOT WIRED INTO PRODUCTION WORKER` (`contents: write` intentionally absent).
+2. Live CI failure/pending/stale `check_run` / `workflow_run` events on `repopilot-test`.
+3. Live invalid/unauthorized/duplicate issue-command tests (currently covered in unit/security tests).
+4. Disposable local PostgreSQL worker-process kill / DB-disconnect fault injection.
+5. Render cold-start / restart timing test.
