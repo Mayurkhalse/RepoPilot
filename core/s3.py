@@ -20,7 +20,7 @@ class ObjectStore(Protocol):
 
 
 class BotoS3Store:
-    """Production S3 adapter backed by boto3."""
+    """Production S3 / S3-compatible (Cloudflare R2) adapter backed by boto3."""
 
     def __init__(
         self,
@@ -28,6 +28,9 @@ class BotoS3Store:
         *,
         region_name: str | None = None,
         endpoint_url: str | None = None,
+        aws_access_key_id: str | None = None,
+        aws_secret_access_key: str | None = None,
+        sse: str | None = "AES256",
         client: Any | None = None,
     ) -> None:
         if client is None:
@@ -35,16 +38,48 @@ class BotoS3Store:
                 import boto3  # type: ignore[import-untyped]
             except ImportError as exc:
                 raise ExternalServiceError(
-                    "boto3 is required for BotoS3Store; install repopilot[aws]"
+                    "boto3 is required for BotoS3Store; install repopilot[aws] or repopilot[free]"
                 ) from exc
             kwargs: dict[str, Any] = {}
             if region_name:
                 kwargs["region_name"] = region_name
             if endpoint_url:
                 kwargs["endpoint_url"] = endpoint_url
+            if aws_access_key_id:
+                kwargs["aws_access_key_id"] = aws_access_key_id
+            if aws_secret_access_key:
+                kwargs["aws_secret_access_key"] = aws_secret_access_key
             client = boto3.client("s3", **kwargs)
         self._bucket = bucket_name
+        self._sse = sse
         self._client = client
+
+    @classmethod
+    def for_r2(
+        cls,
+        *,
+        bucket_name: str,
+        endpoint_url: str,
+        access_key_id: str,
+        secret_access_key: str,
+        client: Any | None = None,
+    ) -> BotoS3Store:
+        """Construct an S3-compatible store configured for Cloudflare R2."""
+        if not bucket_name or not endpoint_url:
+            raise ExternalServiceError("R2_BUCKET_NAME and R2_ENDPOINT_URL must be configured")
+        if not access_key_id or not secret_access_key:
+            raise ExternalServiceError(
+                "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be configured"
+            )
+        return cls(
+            bucket_name,
+            region_name="auto",
+            endpoint_url=endpoint_url,
+            aws_access_key_id=access_key_id,
+            aws_secret_access_key=secret_access_key,
+            sse=None,
+            client=client,
+        )
 
     def put_text(self, key: str, content: str, *, content_type: str = "text/plain") -> None:
         self.put_bytes(key, content.encode("utf-8"), content_type=content_type)
@@ -56,14 +91,16 @@ class BotoS3Store:
     def put_bytes(
         self, key: str, content: bytes, *, content_type: str = "application/octet-stream"
     ) -> None:
+        kwargs: dict[str, Any] = {
+            "Bucket": self._bucket,
+            "Key": key,
+            "Body": content,
+            "ContentType": content_type,
+        }
+        if self._sse:
+            kwargs["ServerSideEncryption"] = self._sse
         try:
-            self._client.put_object(
-                Bucket=self._bucket,
-                Key=key,
-                Body=content,
-                ContentType=content_type,
-                ServerSideEncryption="AES256",
-            )
+            self._client.put_object(**kwargs)
         except Exception as exc:
             raise ExternalServiceError(f"S3 put_object failed for {key}: {exc}") from exc
 
