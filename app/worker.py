@@ -1,0 +1,274 @@
+"""Durable background worker polling the PostgreSQL FIFO job queue."""
+
+from __future__ import annotations
+
+import os
+import socket
+import threading
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+from core.job_queue import JobRecord, PostgresJobQueue
+from core.logging import get_logger, log_event
+
+_logger = get_logger(__name__)
+
+JobProcessor = Callable[[JobRecord], None]
+
+
+class DurableJobWorker:
+    """Single controlled background worker thread with graceful shutdown and lease recovery."""
+
+    def __init__(
+        self,
+        queue: PostgresJobQueue,
+        processor: JobProcessor,
+        *,
+        poll_seconds: float = 2.0,
+        lease_seconds: int = 120,
+        worker_id: str | None = None,
+    ) -> None:
+        self._queue = queue
+        self._processor = processor
+        self._poll_seconds = max(0.1, float(poll_seconds))
+        self._lease_seconds = max(10, int(lease_seconds))
+        host = socket.gethostname()
+        self._worker_id = worker_id or f"{host}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_error: str | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"repopilot-worker-{self._worker_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        log_event(_logger, 20, "Started durable job worker", worker_id=self._worker_id)
+
+    def stop(self, *, timeout_seconds: float = 15.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout_seconds)
+            self._thread = None
+        log_event(_logger, 20, "Stopped durable job worker", worker_id=self._worker_id)
+
+    def run_once(self) -> bool:
+        """Claim and process at most one job. Returns True if a job was handled."""
+        job = self._queue.claim_next(
+            worker_id=self._worker_id,
+            lease_seconds=self._lease_seconds,
+        )
+        if job is None:
+            return False
+        try:
+            self._processor(job)
+        except Exception as exc:  # noqa: BLE001 - retry with backoff / DLQ on poison message
+            self.last_error = f"{type(exc).__name__}"
+            status = self._queue.fail_or_dlq(
+                job_id=job.id,
+                worker_id=self._worker_id,
+                error=type(exc).__name__,
+            )
+            log_event(
+                _logger,
+                40,
+                "Job processing failed",
+                job_id=job.id,
+                group_key=job.group_key,
+                result_status=status,
+                error=type(exc).__name__,
+            )
+            return True
+
+        acked = self._queue.ack(job_id=job.id, worker_id=self._worker_id)
+        if not acked:
+            log_event(
+                _logger,
+                30,
+                "Skipped ack for job whose lease expired",
+                job_id=job.id,
+                worker_id=self._worker_id,
+            )
+        return True
+
+    def _run_loop(self) -> None:
+        try:
+            requeued, dead = self._queue.reclaim_expired_leases()
+            if requeued or dead:
+                log_event(
+                    _logger,
+                    20,
+                    "Recovered expired job leases on startup",
+                    requeued=requeued,
+                    dead=dead,
+                )
+        except Exception as exc:  # noqa: BLE001 - continue polling after transient DB hiccup
+            self.last_error = type(exc).__name__
+            log_event(_logger, 30, "Startup lease recovery failed", error=type(exc).__name__)
+
+        while not self._stop_event.is_set():
+            try:
+                handled = self.run_once()
+                if handled:
+                    continue
+            except Exception as exc:  # noqa: BLE001 - keep worker alive across DB blips
+                self.last_error = type(exc).__name__
+                log_event(_logger, 40, "Worker poll error", error=type(exc).__name__)
+            self._stop_event.wait(self._poll_seconds)
+
+
+def build_default_processor(
+    *,
+    store: Any,
+    object_store: Any,
+    llm_client: Any | None,
+    github_app_id: str,
+    github_app_private_key: str,
+    token_provider: Any | None = None,
+) -> JobProcessor:
+    """Build in-process event processor reusing RepoPilot's domain services.
+
+    NOTE: Does NOT wire `MergeExecutor` automatically; merge execution remains
+    a separately reviewed integration milestone.
+    """
+    from agent.nodes.workflow_nodes import AgentDependencies
+    from agent.state import AgentState
+    from core.config import Config, HolidayModeConfig
+    from core.ddb import verify_repo_installation_binding
+    from core.github_client import GitHubRESTClient, mint_installation_token
+    from core.models import ActionProposal, ActionResult, ItemContext
+    from core.plugin_api import OutputGuard
+    from functions.action_executor.handler import execute_proposal
+    from functions.agent_runner.handler import run_agent_with_context
+    from functions.event_processor.handler import get_active_incident_level
+    from functions.event_processor.orchestrator import (
+        OrchestratorDependencies,
+        process_event_envelope,
+    )
+    from functions.session_control.handler import handle_slash_command
+    from plugins.guards.heuristics import HeuristicsGuard
+    from plugins.output_guards.action_validator import ActionValidatorGuard
+    from plugins.output_guards.comment_filter import CommentFilterGuard
+
+    def _make_client(inst_id: int, permissions: dict[str, str]) -> GitHubRESTClient:
+        if token_provider is not None:
+            return token_provider.client(inst_id, permissions=permissions)  # type: ignore[no-any-return]
+        token = mint_installation_token(
+            github_app_id,
+            github_app_private_key,
+            inst_id,
+            permissions=permissions,
+        )
+        return GitHubRESTClient(token)
+
+    def _process(job: JobRecord) -> None:
+        config = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
+        envelope = dict(job.payload)
+        out_guards: list[OutputGuard] = [
+            CommentFilterGuard(
+                link_allowlist=config.guardrails.output.link_allowlist,
+                max_chars=config.guardrails.output.max_comment_chars,
+            ),
+            ActionValidatorGuard(),
+        ]
+        agent_deps = AgentDependencies(bedrock=llm_client, store=store)
+
+        def _session_invoker(payload: dict[str, Any]) -> dict[str, Any]:
+            repo_id = str(payload["repo_id"])
+            inst_id = int(payload["installation_id"])
+            verify_repo_installation_binding(store, repo_id, inst_id)
+            gh_read = _make_client(inst_id, {"metadata": "read", "pull_requests": "read"})
+            try:
+                res = handle_slash_command(
+                    repo_id=repo_id,
+                    repo_full_name=str(payload["repo_full_name"]),
+                    sender_login=str(payload["sender_login"]),
+                    comment_body=str(payload["comment_body"]),
+                    item_number=int(payload["item_number"]),
+                    item_type=str(payload["item_type"]),
+                    head_sha=payload.get("head_sha"),
+                    config=config,
+                    store=store,
+                    object_store=object_store,
+                    gh_read=gh_read,
+                )
+                return {"ok": True, "handled": res.handled, "message": res.message}
+            finally:
+                gh_read.close()
+
+        def _agent_invoker(
+            state: AgentState, verdict: str, incident_level: int
+        ) -> tuple[list[ActionProposal], list[str]]:
+            repo_obj = state.get("repo")
+            repo_id = str(getattr(repo_obj, "repo_id", "") or "")
+            effective_level = max(
+                incident_level,
+                get_active_incident_level(store, repo_id or "global"),
+            )
+            return run_agent_with_context(
+                state,
+                verdict=verdict,  # type: ignore[arg-type]
+                incident_level=effective_level,
+                deps=agent_deps,
+            )
+
+        def _action_invoker(
+            proposal: ActionProposal,
+            repo_full_name: str,
+            session_id: str,
+            ctx: ItemContext,
+            incident_level: int,
+            installation_id: int,
+        ) -> ActionResult:
+            verify_repo_installation_binding(store, ctx.repo_id, installation_id)
+            gh_write = _make_client(installation_id, {"issues": "write", "pull_requests": "write"})
+            try:
+                return execute_proposal(
+                    proposal,
+                    repo_full_name=repo_full_name,
+                    session_id=session_id,
+                    ctx=ctx,
+                    config=config,
+                    output_guards=out_guards,
+                    store=store,
+                    gh_write=gh_write,
+                    incident_level=max(
+                        incident_level, get_active_incident_level(store, ctx.repo_id)
+                    ),
+                )
+            finally:
+                gh_write.close()
+
+        def _gh_read_factory(repo_id: str, inst_id: int) -> Any:
+            verify_repo_installation_binding(store, repo_id, inst_id)
+            return _make_client(inst_id, {"metadata": "read", "pull_requests": "read"})
+
+        deps = OrchestratorDependencies(
+            config=config,
+            store=store,
+            object_store=object_store,
+            input_guards=[HeuristicsGuard()],
+            output_guards=out_guards,
+            agent_deps=agent_deps,
+            session_invoker=_session_invoker,
+            agent_invoker=_agent_invoker,
+            action_invoker=_action_invoker,
+            gh_read_factory=_gh_read_factory,
+        )
+        process_event_envelope(envelope, deps)
+
+    return _process
