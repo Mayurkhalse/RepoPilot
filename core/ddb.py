@@ -26,9 +26,7 @@ class DynamoDBStore(Protocol):
         if_not_exists: bool = False,
     ) -> bool: ...
 
-    def delete_item(
-        self, pk: str, sk: str, *, expected_job_id: str | None = None
-    ) -> None: ...
+    def delete_item(self, pk: str, sk: str, *, expected_job_id: str | None = None) -> None: ...
 
     def query_prefix(
         self, pk: str, sk_prefix: str, *, consistent_read: bool = False

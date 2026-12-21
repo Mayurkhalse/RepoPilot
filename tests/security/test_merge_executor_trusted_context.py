@@ -53,9 +53,7 @@ def _seed_trusted_merge_env(
     a_pk, a_sk = active_session_key(repo_id)
     store.put_item({"PK": a_pk, "SK": a_sk, "session_id": session_id})
     key = (
-        f"config-snapshots/{repo_id}/{session_id}.json"
-        if config_s3_key is None
-        else config_s3_key
+        f"config-snapshots/{repo_id}/{session_id}.json" if config_s3_key is None else config_s3_key
     )
     s_pk, s_sk = session_key(repo_id, session_id)
     store.put_item(
@@ -69,9 +67,7 @@ def _seed_trusted_merge_env(
         }
     )
     if key and key.startswith(f"config-snapshots/{repo_id}/"):
-        object_store.put_text(
-            key, cfg.model_dump_json(indent=2), content_type="application/json"
-        )
+        object_store.put_text(key, cfg.model_dump_json(indent=2), content_type="application/json")
     ak_pk, ak_sk = ack_key(repo_id, pr_number, "maintainer")
     store.put_item(
         {

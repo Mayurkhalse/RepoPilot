@@ -336,8 +336,8 @@ class GitHubRESTClient:
                     raw_total = checks_data["total_count"]
                     if isinstance(raw_total, bool) or not isinstance(raw_total, int):
                         return "error"
-                    reported_total = raw_total if reported_total is None else max(
-                        reported_total, raw_total
+                    reported_total = (
+                        raw_total if reported_total is None else max(reported_total, raw_total)
                     )
                 runs.extend(page_runs)
 
