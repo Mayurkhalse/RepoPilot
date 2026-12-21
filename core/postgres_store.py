@@ -84,6 +84,7 @@ def create_connection_pool(
         conninfo=database_url,
         min_size=max(1, min_size),
         max_size=max(min_size, max_size),
+        check=ConnectionPool.check_connection,
         open=True,
     )
 

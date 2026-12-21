@@ -131,8 +131,11 @@ def create_app(
         if not repo_id and event_name not in {"installation", "installation_repositories"}:
             return JSONResponse(status_code=400, content={"error": "missing_repository_id"})
 
+        # Queue CI events even without an active session so _handle_ci_event can record
+        # passive verification evidence; no autonomous actions run outside an active session.
+        ci_evidence_event = event_name in {"check_run", "check_suite", "workflow_run"}
         is_control = _is_session_control_event(event_name, payload)
-        if repo_id and not is_control:
+        if repo_id and not is_control and not ci_evidence_event:
             sess_pk, sess_sk = active_session_key(repo_id)
             if not active_store.get_item(sess_pk, sess_sk, consistent_read=True):
                 return JSONResponse(

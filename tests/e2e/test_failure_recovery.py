@@ -160,3 +160,119 @@ def test_worker_stale_lease_skips_ack_cleanly() -> None:
     assert w.run_once() is True
     assert q.acked == [99]
     assert q.failed == []
+
+
+@pytest.mark.unit
+def test_repeated_holiday_on_does_not_create_duplicate_active_session() -> None:
+    from core.config import Config, HolidayModeConfig
+    from core.ddb import InMemoryDynamoDBStore, active_session_key
+    from core.s3 import InMemoryObjectStore
+    from functions.session_control.handler import handle_slash_command
+
+    class _OwnerGH:
+        def get_user_permission(self, repo_full_name: str, username: str) -> str:
+            return "admin"
+
+    store = InMemoryDynamoDBStore()
+    objects = InMemoryObjectStore()
+    cfg = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
+
+    r1 = handle_slash_command(
+        repo_id="42",
+        repo_full_name="org/repo",
+        sender_login="owner",
+        comment_body="/holiday on",
+        item_number=1,
+        item_type="issue",
+        head_sha=None,
+        config=cfg,
+        store=store,
+        object_store=objects,
+        gh_read=_OwnerGH(),  # type: ignore[arg-type]
+    )
+    r2 = handle_slash_command(
+        repo_id="42",
+        repo_full_name="org/repo",
+        sender_login="owner",
+        comment_body="/holiday on",
+        item_number=1,
+        item_type="issue",
+        head_sha=None,
+        config=cfg,
+        store=store,
+        object_store=objects,
+        gh_read=_OwnerGH(),  # type: ignore[arg-type]
+    )
+    assert r1.handled is True and r2.handled is True
+    assert r1.session_id and r2.session_id == r1.session_id
+    active = store.get_item(*active_session_key("42"), consistent_read=True)
+    assert active is not None and active["session_id"] == r1.session_id
+    sessions = store.query_prefix("REPO#42", "SESSION#", consistent_read=True)
+    assert len(sessions) == 1
+
+
+@pytest.mark.unit
+def test_concurrent_holiday_on_leaves_single_consistent_session() -> None:
+    import threading
+
+    from core.config import Config, HolidayModeConfig
+    from core.ddb import InMemoryDynamoDBStore, active_session_key
+    from core.s3 import InMemoryObjectStore
+    from functions.session_control.handler import handle_slash_command
+
+    class _OwnerGH:
+        def get_user_permission(self, repo_full_name: str, username: str) -> str:
+            return "admin"
+
+    class _AtomicStore(InMemoryDynamoDBStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self._lock = threading.Lock()
+
+        def put_item(self, item: dict[str, Any], *, if_not_exists: bool = False) -> bool:
+            with self._lock:
+                return super().put_item(item, if_not_exists=if_not_exists)
+
+        def delete_item(self, pk: str, sk: str, *, expected_job_id: str | None = None) -> None:
+            with self._lock:
+                super().delete_item(pk, sk, expected_job_id=expected_job_id)
+
+    store = _AtomicStore()
+    objects = InMemoryObjectStore()
+    cfg = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
+    barrier = threading.Barrier(2)
+    results: list[Any] = []
+    res_lock = threading.Lock()
+
+    def _run() -> None:
+        barrier.wait()
+        r = handle_slash_command(
+            repo_id="42",
+            repo_full_name="org/repo",
+            sender_login="owner",
+            comment_body="/holiday on",
+            item_number=1,
+            item_type="issue",
+            head_sha=None,
+            config=cfg,
+            store=store,
+            object_store=objects,
+            gh_read=_OwnerGH(),  # type: ignore[arg-type]
+        )
+        with res_lock:
+            results.append(r)
+
+    t1 = threading.Thread(target=_run)
+    t2 = threading.Thread(target=_run)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert len(results) == 2
+    assert results[0].session_id and results[0].session_id == results[1].session_id
+    active = store.get_item(*active_session_key("42"), consistent_read=True)
+    assert active is not None and active["session_id"] == results[0].session_id
+    sessions = store.query_prefix("REPO#42", "SESSION#", consistent_read=True)
+    assert len(sessions) == 1
+    assert sessions[0]["status"] == "active"

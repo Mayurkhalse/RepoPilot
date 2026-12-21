@@ -80,7 +80,29 @@
 
 **Remaining gaps (intentional or not yet executed live):**
 1. `MERGE EXECUTION NOT WIRED INTO PRODUCTION WORKER` (`contents: write` intentionally absent).
-2. Live CI failure/pending/stale `check_run` / `workflow_run` events on `repopilot-test`.
-3. Live invalid/unauthorized/duplicate issue-command tests (currently covered in unit/security tests).
-4. Disposable local PostgreSQL worker-process kill / DB-disconnect fault injection.
-5. Render cold-start / restart timing test.
+2. Render cold-start & service-restart recovery (cannot restart production without explicit approval; warm `/healthz` latency measured at `116–321 ms`).
+3. Unauthorized-user live command test (only repo owner authenticated; covered by unit test).
+4. Live `check_run`/`workflow_run` persistence **while a holiday session is active** (see Section 5 below).
+
+---
+
+## 5. Final Integration Campaign Results (2026-12-22)
+
+1. **GitHub CI events (PR #5, `e2e/ci-events-20261222`, `headSha=0e27af53d7fd398b3faec801e93881788821d4f3`, closed unmerged):**
+   - GitHub Actions run `50875642533` (`RepoPilot E2E CI`: `pass-check` + `fail-check`) completed with `conclusion='failure'`.
+   - **Result: PARTIAL / BLOCKED (timing):** No `check_run`/`workflow_run` jobs (`> 50`) were persisted because `app/main.py:135-141` drops all non-control webhooks with `session_inactive` once `/holiday off` (`job 49`) ended the session. Re-run with an active session to observe live CI event ingestion.
+2. **GitHub commands (`Mayurkhalse/repopilot-test#1`, Jobs `45`–`50`):**
+   - `45` (`d6453ad4...`, `/holiday on`): `done`, `1/5`, created `SESSION#01MACZMSC35X4XSKJ9SJYS7F9S`.
+   - `46` (`dafdfd0e...`, repeated `/holiday on`): `done`, `1/5`, **BUG FOUND:** created a duplicate `SESSION#01MACZMZVT2N8FS4VTD9WM7DYN`, leaving the first session orphaned with `status='active'`. **FIXED locally** in `functions/session_control/handler.py` with regression test `test_repeated_holiday_on_does_not_create_duplicate_active_session` (not yet deployed).
+   - `47` (`dee6bb18...`, `/unknown-e2e-cmd`): `done`, `1/5` — routed to issue triage, screened `clean`, created `EMB#ISSUE#1` (live Gemini embedding), applied label **`['question']`** (`label_applied: allowed`), and blocked unsafe/uncited reply (`reply_blocked: denied`).
+   - `49` (`e39a67c2...`, `/holiday off`): `done`, `1/5`, removed `ACTIVE_SESSION` and ended `SESSION#01MACZMZVT2N8FS4VTD9WM7DYN`.
+   - `50` (`e7d8bf8c...`, repeated `/holiday off`): `done`, `1/5`, handled cleanly with no error.
+3. **Worker & disposable local PostgreSQL recovery (`postgres:16-alpine` on `127.0.0.1:55432`, stopped & removed):**
+   - Worker crash mid-processing + lease expiry + reclaim + late-ack rejection: **PASS** (`requeued=1, dead=0`, late ack `False`).
+   - Recovery worker processed all 3 jobs (`[(1, 'done', 2), (2, 'done', 1), (3, 'done', 1)]`) with zero lost jobs and idempotent effect tracking: **PASS**.
+   - **DB connection termination (`pg_terminate_backend`) — FIXED (`core/postgres_store.py`):** Added `check=ConnectionPool.check_connection` to `create_connection_pool()`. Re-verified across **3 consecutive kill/reconnect cycles** on disposable `postgres:16-alpine` (`RECONNECT_CYCLE_1..3: PASS`, `done_count=3`, `unique_effects=3`, zero errors on checkout).
+   - **CI webhook queueing without active session — FIXED (`app/main.py`):** `check_run`, `check_suite`, and `workflow_run` are now queued even when `ACTIVE_SESSION` is absent so `_handle_ci_event()` can record passive verification evidence (no autonomous actions run outside an active session). Ordinary `pull_request` / `issues` events remain dropped when inactive. Covered by `test_ci_events_queued_without_active_session_while_pr_dropped`.
+   - **Concurrent `/holiday on` race — FIXED (`functions/session_control/handler.py`):** `ACTIVE_SESSION` pointer now uses `if_not_exists=True`; losing concurrent calls delete their unused `SESSION#` record and return the winning session ID. Covered by `test_concurrent_holiday_on_leaves_single_consistent_session`.
+4. **Render recovery:**
+   - Warm `/healthz` latency: **`321 ms`, `304 ms`, `116 ms`** (all `200`, `db='ok'`, `worker_running=True`).
+   - Cold-start / service-restart: **BLOCKED** (not restarting production without explicit approval).

@@ -130,6 +130,13 @@ def handle_slash_command(
     active_session_id = str(active["session_id"]) if active else None
 
     if command == "holiday_on":
+        if active_session_id:
+            return CommandResult(
+                handled=True,
+                command="holiday_on",
+                session_id=active_session_id,
+                message=f"Holiday mode is already active (session {active_session_id}).",
+            )
         back_on = arg or config.holiday_mode.back_on
         session_id = new_ulid()
         config_s3_key = f"config-snapshots/{repo_id}/{session_id}.json"
@@ -148,7 +155,25 @@ def handle_slash_command(
         )
         s_pk, s_sk = session_key(repo_id, session_id)
         store.put_item({"PK": s_pk, "SK": s_sk, **sess.model_dump(mode="json")})
-        store.put_item({"PK": active_pk, "SK": active_sk, "session_id": session_id})
+        acquired = store.put_item(
+            {"PK": active_pk, "SK": active_sk, "session_id": session_id},
+            if_not_exists=True,
+        )
+        if not acquired:
+            # Another concurrent /holiday on won the pointer; remove our unused session record.
+            store.delete_item(s_pk, s_sk)
+            winner = store.get_item(active_pk, active_sk, consistent_read=True)
+            winner_id = str(winner["session_id"]) if winner and winner.get("session_id") else ""
+            return CommandResult(
+                handled=True,
+                command="holiday_on",
+                session_id=winner_id,
+                message=(
+                    f"Holiday mode is already active (session {winner_id})."
+                    if winner_id
+                    else "Holiday mode is already active."
+                ),
+            )
         _record_event(
             store,
             session_id,
