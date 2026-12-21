@@ -42,6 +42,7 @@ class AppSettings(BaseSettings):
     github_app_id: str = Field(default="", alias="REPOPILOT_GITHUB_APP_ID")
     github_app_private_key: str = Field(default="", alias="GITHUB_APP_PRIVATE_KEY")
     github_webhook_secret: str = Field(default="", alias="GITHUB_WEBHOOK_SECRET")
+    bot_login: str = Field(default="", alias="REPOPILOT_BOT_LOGIN")
 
     # Internal scheduling
     internal_tick_secret: str = Field(default="", alias="INTERNAL_TICK_SECRET")

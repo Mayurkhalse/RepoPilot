@@ -53,7 +53,13 @@ def normalise_webhook_event(envelope: dict[str, Any]) -> NormalizedWebhookEvent:
 
     if "pull_request" in payload and isinstance(payload["pull_request"], dict):
         pr = payload["pull_request"]
-        sender_assoc = str(pr.get("author_association") or "NONE")
+        pr_author_login = str((pr.get("user") or {}).get("login") or "")
+        pr_author_assoc = str(pr.get("author_association") or "NONE")
+        # Never inherit PR author trust for a different or unverified actor (e.g. editor).
+        if sender_login and pr_author_login and sender_login.lower() == pr_author_login.lower():
+            sender_assoc = pr_author_assoc
+        else:
+            sender_assoc = "NONE"
         head = pr.get("head") or {}
         branch_name = str(head.get("ref") or "")
         title = str(pr.get("title") or "")
@@ -63,27 +69,45 @@ def normalise_webhook_event(envelope: dict[str, Any]) -> NormalizedWebhookEvent:
             item_type="pr",
             number=int(pr.get("number") or 0),
             head_sha=head.get("sha"),
-            author_login=str((pr.get("user") or {}).get("login") or sender_login),
-            author_association=sender_assoc,
+            author_login=pr_author_login,
+            author_association=pr_author_assoc,
         )
     elif "issue" in payload and isinstance(payload["issue"], dict):
         issue = payload["issue"]
         item_type = "pr" if "pull_request" in issue else "issue"
-        sender_assoc = str(issue.get("author_association") or "NONE")
+        issue_author_login = str((issue.get("user") or {}).get("login") or "")
+        issue_author_assoc = str(issue.get("author_association") or "NONE")
+        if (
+            sender_login
+            and issue_author_login
+            and sender_login.lower() == issue_author_login.lower()
+        ):
+            sender_assoc = issue_author_assoc
+        else:
+            sender_assoc = "NONE"
         title = str(issue.get("title") or "")
         body = str(issue.get("body") or "")
         item = ItemRef(
             repo_id=repo.repo_id,
             item_type=item_type,  # type: ignore[arg-type]
             number=int(issue.get("number") or 0),
-            author_login=str((issue.get("user") or {}).get("login") or sender_login),
-            author_association=sender_assoc,
+            author_login=issue_author_login,
+            author_association=issue_author_assoc,
         )
 
     if "comment" in payload and isinstance(payload["comment"], dict):
         comment = payload["comment"]
         comment_body = str(comment.get("body") or "")
-        sender_assoc = str(comment.get("author_association") or sender_assoc)
+        comment_author_login = str((comment.get("user") or {}).get("login") or "")
+        # Never inherit issue/PR author association, and fail closed on mismatched comment actor.
+        if (
+            comment_author_login
+            and sender_login
+            and comment_author_login.lower() != sender_login.lower()
+        ):
+            sender_assoc = "NONE"
+        else:
+            sender_assoc = str(comment.get("author_association") or "NONE")
 
     commit_messages: list[str] = []
     for commit in payload.get("commits") or []:

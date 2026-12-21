@@ -63,6 +63,16 @@ from plugins.guards.pipeline import run_input_guardrails
 from plugins.verifiers.ci_status import CIStatusVerifier
 
 _IDEMP_TTL_SECONDS = 7 * 24 * 3600
+_PR_SCREEN_ACTIONS = frozenset({"opened", "synchronize", "reopened", "ready_for_review"})
+
+
+def _is_self_bot_login(sender_login: str, bot_login: str) -> bool:
+    """Return True only when `sender_login` matches the configured App bot login exactly."""
+    sender_norm = (sender_login or "").strip().lower()
+    bot_norm = (bot_login or "").strip().lower()
+    if not sender_norm or not bot_norm:
+        return False
+    return sender_norm == bot_norm
 
 
 @dataclass
@@ -86,6 +96,7 @@ class OrchestratorDependencies:
     ) = None
     session_invoker: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     gh_read_factory: Callable[[str, int], GitHubReadClient] | None = None
+    bot_login: str = ""
 
 
 @dataclass
@@ -442,6 +453,15 @@ def process_event_envelope(
                 reason="missing repository id",
             )
 
+        # Ignore comments authored by RepoPilot's own bot login to avoid self-screening loops.
+        if ev.event_name == "issue_comment" and _is_self_bot_login(ev.sender_login, deps.bot_login):
+            return OrchestrationResult(
+                handled=False,
+                route="self_bot_ignored",
+                delivery_id=delivery_id,
+                reason=f"ignored self-authored comment from '{ev.sender_login}'",
+            )
+
         # Route 1: Slash command session control (permission checked via GitHub API)
         if (
             ev.event_name == "issue_comment"
@@ -568,6 +588,34 @@ def process_event_envelope(
                 reason="incident level 2: logged event only",
             )
 
+        # Explicit pull_request action filter before screening or summarization.
+        if ev.event_name == "pull_request" and ev.item.item_type == "pr":
+            if ev.action == "closed":
+                payload_pr = (envelope.get("payload") or {}).get("pull_request") or {}
+                closed_state = "MERGED" if payload_pr.get("merged") else "CLOSED"
+                upsert_item_state(deps.store, ev, state=closed_state)
+                return OrchestrationResult(
+                    handled=True,
+                    route="pull_request_closed",
+                    delivery_id=delivery_id,
+                    reason=f"recorded PR state={closed_state} without re-screening",
+                )
+            if ev.action == "converted_to_draft":
+                upsert_item_state(deps.store, ev, state="RECEIVED")
+                return OrchestrationResult(
+                    handled=True,
+                    route="pull_request_draft",
+                    delivery_id=delivery_id,
+                    reason="recorded PR converted_to_draft without re-screening",
+                )
+            if ev.action not in _PR_SCREEN_ACTIONS and ev.action != "edited":
+                return OrchestrationResult(
+                    handled=False,
+                    route="pull_request_ignored",
+                    delivery_id=delivery_id,
+                    reason=f"pull_request action '{ev.action}' does not require screening",
+                )
+
         # Route 4 & 5: Issue / ordinary comment / PR -> normalise + input guardrails
         fields = extract_untrusted_fields(
             ev, max_field_chars=deps.config.guardrails.input.max_field_chars
@@ -620,6 +668,16 @@ def process_event_envelope(
                 proposals_count=len(executed),
                 executed_actions=executed,
                 reason="blocked by input guardrails",
+            )
+
+        # PR edits are screened (and quarantined if blocked) but never re-classified or summarized.
+        if ev.event_name == "pull_request" and ev.item.item_type == "pr" and ev.action == "edited":
+            return OrchestrationResult(
+                handled=True,
+                route="pull_request_edited",
+                delivery_id=delivery_id,
+                verdict=verdict.verdict,
+                reason="screened edited PR fields without re-summarizing",
             )
 
         # Route 4: Issues & ordinary issue comments

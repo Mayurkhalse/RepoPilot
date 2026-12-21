@@ -215,13 +215,22 @@ def _load_latest_guard_verdict(
     pr_number: int,
     live_head_sha: str,
 ) -> tuple[Verdict | None, str | None, str | None]:
-    """Load the latest persisted VERDICT# for ITEM#{repo_id}#pr#{pr_number} matching live SHA."""
+    """Load the latest persisted VERDICT# for ITEM#{repo_id}#PR#{pr_number} matching live SHA.
+
+    Falls back to legacy lowercase `ITEM#{repo_id}#pr#{pr_number}` if no canonical records exist.
+    """
     try:
         rows = store.query_prefix(
-            f"ITEM#{repo_id}#pr#{pr_number}",
+            f"ITEM#{repo_id}#PR#{pr_number}",
             "VERDICT#",
             consistent_read=True,
         )
+        if not rows:
+            rows = store.query_prefix(
+                f"ITEM#{repo_id}#pr#{pr_number}",
+                "VERDICT#",
+                consistent_read=True,
+            )
     except Exception as exc:  # noqa: BLE001 - fail closed on persistent store failure
         return (
             None,

@@ -139,6 +139,7 @@ def build_default_processor(
     github_app_id: str,
     github_app_private_key: str,
     token_provider: Any | None = None,
+    bot_login: str = "",
 ) -> JobProcessor:
     """Build in-process event processor reusing RepoPilot's domain services.
 
@@ -288,6 +289,7 @@ def build_default_processor(
             agent_invoker=_agent_invoker,
             action_invoker=_action_invoker,
             gh_read_factory=_gh_read_factory,
+            bot_login=bot_login,
         )
         process_event_envelope(envelope, deps)
 

@@ -232,7 +232,9 @@ def activity_key(session_id: str, event_id: str) -> tuple[str, str]:
 
 
 def verdict_key(repo_id: str, item_type: str, number: int, verdict_id: str) -> tuple[str, str]:
-    return f"ITEM#{repo_id}#{item_type}#{number}", f"VERDICT#{verdict_id}"
+    # Canonical partition key uses uppercase "PR" for pull requests to match ack_key/merge_job_key.
+    canonical_type = "PR" if item_type.lower() == "pr" else item_type
+    return f"ITEM#{repo_id}#{canonical_type}#{number}", f"VERDICT#{verdict_id}"
 
 
 def verification_key(repo_id: str, pr_number: int, kind: str, head_sha: str) -> tuple[str, str]:

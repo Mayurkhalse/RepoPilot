@@ -156,6 +156,7 @@ def build_container(
             github_app_id=settings.github_app_id,
             github_app_private_key=settings.github_app_private_key,
             token_provider=active_tokens,
+            bot_login=settings.bot_login,
         )
         active_worker = DurableJobWorker(
             active_queue,
