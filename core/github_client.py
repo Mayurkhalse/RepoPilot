@@ -24,6 +24,8 @@ from core.models import FileChange
 class GitHubReadClient(Protocol):
     def get_issue(self, full_name: str, number: int) -> dict[str, Any]: ...
 
+    def get_pull_request(self, full_name: str, number: int) -> dict[str, Any]: ...
+
     def get_pr_files(self, full_name: str, number: int) -> list[FileChange]: ...
 
     def get_user_permission(self, full_name: str, username: str) -> str: ...
@@ -212,6 +214,9 @@ class GitHubRESTClient:
 
     def get_issue(self, full_name: str, number: int) -> dict[str, Any]:
         return dict(self._request("GET", f"/repos/{full_name}/issues/{number}"))
+
+    def get_pull_request(self, full_name: str, number: int) -> dict[str, Any]:
+        return dict(self._request("GET", f"/repos/{full_name}/pulls/{number}"))
 
     def get_pr_files(
         self,

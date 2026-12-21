@@ -21,6 +21,7 @@ class FakeGitHubClient:
         files: list[FileChange] | None = None,
         permissions: dict[str, str] | None = None,
         ci_status: str = "pass",
+        pull_requests: dict[int, dict[str, Any]] | None = None,
     ) -> None:
         self.comments: list[tuple[str, int, str]] = []
         self.labels: list[tuple[str, int, list[str]]] = []
@@ -29,9 +30,15 @@ class FakeGitHubClient:
         self._files = files or []
         self._permissions = permissions or {"maintainer": "admin"}
         self._ci_status = ci_status
+        self._pull_requests = pull_requests or {}
 
     def get_issue(self, full_name: str, number: int) -> dict[str, Any]:
         return {"number": number, "title": f"Issue #{number}"}
+
+    def get_pull_request(self, full_name: str, number: int) -> dict[str, Any]:
+        if number in self._pull_requests:
+            return dict(self._pull_requests[number])
+        return {"number": number, "head": {"sha": f"sha-head-{number}"}}
 
     def get_pr_files(self, full_name: str, number: int) -> list[FileChange]:
         return list(self._files)

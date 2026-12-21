@@ -293,30 +293,70 @@ def handle_slash_command(
         )
 
     if command == "approve":
-        if head_sha:
-            a_pk, a_sk = ack_key(repo_id, item_number, sender_login)
-            store.put_item(
-                {
-                    "PK": a_pk,
-                    "SK": a_sk,
-                    "user": sender_login,
-                    "head_sha": head_sha,
-                    "at": utc_now().isoformat(),
-                }
+        if item_type != "pr" or item_number <= 0:
+            return CommandResult(
+                handled=False,
+                command=command,
+                message=f"/approve is only valid on pull requests, not {item_type}#{item_number}.",
+                session_id=active_session_id,
             )
+        try:
+            pr = gh_read.get_pull_request(repo_full_name, item_number)
+        except Exception as exc:  # noqa: BLE001 - fail closed if PR lookup fails
+            return CommandResult(
+                handled=False,
+                command=command,
+                message=f"Unable to fetch PR #{item_number} for approval ({type(exc).__name__}).",
+                session_id=active_session_id,
+            )
+        if not isinstance(pr, dict) or int(pr.get("number") or 0) != item_number:
+            return CommandResult(
+                handled=False,
+                command=command,
+                message=f"PR identity verification failed for {item_ref}.",
+                session_id=active_session_id,
+            )
+        live_sha = str((pr.get("head") or {}).get("sha") or "").strip()
+        if not live_sha:
+            return CommandResult(
+                handled=False,
+                command=command,
+                message=f"Unable to determine current head SHA for {item_ref}.",
+                session_id=active_session_id,
+            )
+        if head_sha and head_sha != live_sha:
+            return CommandResult(
+                handled=False,
+                command=command,
+                message=(
+                    f"Stale approval rejected for {item_ref}: "
+                    f"expected {head_sha[:8]} but current head is {live_sha[:8]}."
+                ),
+                session_id=active_session_id,
+            )
+        a_pk, a_sk = ack_key(repo_id, item_number, sender_login)
+        store.put_item(
+            {
+                "PK": a_pk,
+                "SK": a_sk,
+                "user": sender_login,
+                "head_sha": live_sha,
+                "at": utc_now().isoformat(),
+            }
+        )
         _record_event(
             store,
             active_session_id,
             EventKind.VERIFICATION_FINISHED,
             actor=sender_login,
             item_ref=item_ref,
-            summary=f"Maintainer approval recorded for {item_ref}",
+            summary=f"Maintainer approval recorded for {item_ref} at {live_sha[:8]}",
             decision="maintainer_ack",
         )
         return CommandResult(
             handled=True,
             command=command,
-            message=f"Maintainer approval recorded for {item_ref}.",
+            message=f"Maintainer approval recorded for {item_ref} ({live_sha[:8]}).",
             session_id=active_session_id,
         )
 
@@ -399,7 +439,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         settings.github_app_id,
         private_key_pem,
         int(event["installation_id"]),
-        permissions={"metadata": "read", "members": "read", "issues": "read"},
+        permissions={"metadata": "read", "pull_requests": "read"},
     )
     object_store = BotoS3Store(
         settings.s3_bucket_name,
