@@ -41,3 +41,4 @@ dashboard/*/build/
 .idea/
 .DS_Store
 Thumbs.db
+.neon

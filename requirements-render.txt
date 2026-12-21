@@ -1,5 +1,5 @@
 # RepoPilot free-tier Render / FastAPI runtime dependencies (Python 3.12)
-# Preserves core runtime + agent dependencies alongside FastAPI, PostgreSQL, and R2 (via boto3).
+# Preserves core runtime + agent dependencies alongside FastAPI, PostgreSQL, and Neon Object Storage (via boto3).
 pydantic>=2.6,<3.0
 pydantic-settings>=2.2,<3.0
 PyYAML>=6.0,<7.0

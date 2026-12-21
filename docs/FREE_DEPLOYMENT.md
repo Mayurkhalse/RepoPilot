@@ -37,8 +37,8 @@ Branch: `free-deployment` (AWS SAM architecture remains preserved on `aws-deploy
 2. Set independent models:
    - `REPOPILOT_LLM_PROVIDER=gemini`
    - `GEMINI_API_KEY`
-   - `GEMINI_CHAT_MODEL` (e.g., `gemini-2.5-flash`)
-   - `GEMINI_EMBEDDING_MODEL` (e.g., `text-embedding-004` or `gemini-embedding-001`)
+   - `GEMINI_CHAT_MODEL` (e.g., `gemini-3.5-flash-lite`)
+   - `GEMINI_EMBEDDING_MODEL` (e.g., `gemini-embedding-2`)
 
 ## 5. Render Deployment
 
