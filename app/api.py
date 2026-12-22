@@ -209,6 +209,78 @@ def _generate_digest_idempotent(
         raise
 
 
+def _dispatch_digest_channels(
+    request: Request,
+    *,
+    repo_id: str,
+    session_id: str,
+    s3_key: str,
+) -> dict[str, Any]:
+    """Dispatch optional GH-issue & Resend email digest channels safely."""
+    from core.ddb import verify_repo_installation_binding
+    from core.digest_delivery import dispatch_digest_deliveries
+
+    cfg = getattr(request.app.state, "settings", None)
+    store = request.app.state.store
+    object_store = getattr(request.app.state, "object_store", None)
+    email_provider = getattr(request.app.state, "email_provider", None)
+    token_provider = getattr(request.app.state, "token_provider", None)
+    gh_enabled = bool(getattr(cfg, "digest_github_issue_enabled", False))
+    em_enabled = bool(getattr(cfg, "email_notifications_enabled", False))
+    email_to = str(getattr(cfg, "email_to", "") or "")
+    if not gh_enabled and not em_enabled:
+        return {
+            "githubIssue": {"status": "skipped_disabled", "issueUrl": None},
+            "email": {
+                "status": "skipped_disabled",
+                "sent": False,
+                "provider": getattr(email_provider, "provider_name", "noop"),
+                "error": None,
+            },
+        }
+    if not s3_key or object_store is None:
+        return {
+            "githubIssue": {"status": "permanent_failed", "error": "digest_body_unavailable"},
+            "email": {
+                "status": "permanent_failed",
+                "sent": False,
+                "error": "digest_body_unavailable",
+            },
+        }
+    markdown_body = str(object_store.get_text(s3_key) or "")
+    title = f"Welcome-back digest — {utc_now().date().isoformat()}"
+
+    def _gh_write_factory(rid: str, inst_id: int) -> Any:
+        verify_repo_installation_binding(store, rid, inst_id)
+        if token_provider is None:
+            raise RuntimeError("github_write_client_unavailable")
+        return token_provider.client(inst_id, permissions={"metadata": "read", "issues": "write"})
+
+    def _perm_preflight(inst_id: int) -> dict[str, bool]:
+        from core.digest_delivery import check_installation_issues_write_permission
+
+        return check_installation_issues_write_permission(
+            inst_id,
+            token_provider=token_provider,
+            github_app_id=str(getattr(cfg, "github_app_id", "") or ""),
+            github_app_private_key=str(getattr(cfg, "github_app_private_key", "") or ""),
+        )
+
+    return dispatch_digest_deliveries(
+        store=store,
+        repo_id=repo_id,
+        session_id=session_id,
+        title=title,
+        markdown_body=markdown_body,
+        email_provider=email_provider,
+        email_to=email_to,
+        email_notifications_enabled=em_enabled,
+        digest_github_issue_enabled=gh_enabled,
+        gh_write_factory=_gh_write_factory if token_provider is not None else None,
+        permission_preflight=_perm_preflight,
+    )
+
+
 def _load_repo_config(store: Any, object_store: Any, repo_id: str) -> Config:
     active = store.get_item(*active_session_key(repo_id), consistent_read=True)
     if active and active.get("session_id"):
@@ -607,6 +679,13 @@ def mutate_repo_session(
                 session_id=active_sid,
                 date_label=utc_now().date().isoformat(),
             )
+            if digest_info.get("status") == "done":
+                digest_info["deliveries"] = _dispatch_digest_channels(
+                    request,
+                    repo_id=repo_id,
+                    session_id=active_sid,
+                    s3_key=str(digest_info.get("s3Key") or ""),
+                )
             notif_service = getattr(request.app.state, "notification_service", None)
             if notif_service is not None and not digest_info.get("idempotentHit"):
                 prefs = _load_notification_prefs(
@@ -1347,6 +1426,13 @@ def generate_digest(request: Request, repo_id: str, session_id: str) -> dict[str
         session_id=session_id,
         date_label=utc_now().date().isoformat(),
     )
+    if digest.get("status") == "done":
+        digest["deliveries"] = _dispatch_digest_channels(
+            request,
+            repo_id=repo_id,
+            session_id=session_id,
+            s3_key=str(digest.get("s3Key") or ""),
+        )
     notif_service = getattr(request.app.state, "notification_service", None)
     if notif_service is not None and not digest.get("idempotentHit"):
         prefs = _load_notification_prefs(getattr(request.app.state, "pool", None), store, repo_id)

@@ -1,13 +1,23 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   MOCK_POLICIES,
   MOCK_QUARANTINE,
   MOCK_REPOS,
   MOCK_SESSIONS,
 } from "@/lib/mocks/data";
-import { ApiError, getGitHubLoginUrl, isMockMode, repoPilotApi, type AuthUser } from "@/lib/api/client";
+import { usePathname, useRouter } from "next/navigation";
+import {
+  ApiError,
+  buildExpiredLoginPath,
+  getGitHubLoginUrl,
+  isMockMode,
+  repoPilotApi,
+  resetUnauthorizedNotification,
+  setUnauthorizedHandler,
+  type AuthUser,
+} from "@/lib/api/client";
 import type { PolicyConfig, QuarantineItem, Repo, SessionInfo } from "@/types/repopilot";
 
 interface ToastMessage {
@@ -49,6 +59,9 @@ interface RepoPilotContextValue {
 const RepoPilotContext = createContext<RepoPilotContextValue | null>(null);
 
 export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const redirectInFlightRef = useRef(false);
   const mockMode = isMockMode();
   const [repos, setRepos] = useState<Repo[]>(mockMode ? MOCK_REPOS : []);
   const [selectedRepoId, setSelectedRepoId] = useState<string>(
@@ -69,6 +82,40 @@ export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
     mockMode ? MOCK_SESSIONS : {}
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const currentRoute = useMemo(() => {
+    const base = pathname || "/";
+    if (typeof window === "undefined") return base;
+    return `${base}${window.location.search || ""}`;
+  }, [pathname]);
+
+  useEffect(() => {
+    if (mockMode) return;
+    if (authUser) {
+      redirectInFlightRef.current = false;
+      resetUnauthorizedNotification();
+    }
+  }, [mockMode, authUser]);
+
+  useEffect(() => {
+    if (mockMode) return;
+    setUnauthorizedHandler(() => {
+      setAuthUser(null);
+      setRepos([]);
+      setSelectedRepoId("");
+      setAuthError("Your session expired. Please sign in again.");
+      const target = buildExpiredLoginPath(
+        typeof window !== "undefined"
+          ? `${window.location.pathname}${window.location.search || ""}`
+          : pathname || "/"
+      );
+      if (target && !redirectInFlightRef.current) {
+        redirectInFlightRef.current = true;
+        router.replace(target);
+      }
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [mockMode, pathname, router]);
 
   useEffect(() => {
     if (mockMode) return;
@@ -232,7 +279,7 @@ export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
       authUser,
       authLoading,
       authError,
-      loginUrl: getGitHubLoginUrl("/"),
+      loginUrl: getGitHubLoginUrl(currentRoute),
       logout,
       theme,
       toggleTheme,
@@ -255,6 +302,7 @@ export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
       authUser,
       authLoading,
       authError,
+      currentRoute,
       logout,
       theme,
       mockMode,

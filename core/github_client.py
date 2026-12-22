@@ -414,6 +414,26 @@ class GitHubRESTClient:
             self._request("POST", f"/repos/{full_name}/issues", json={"title": title, "body": body})
         )
 
+    def list_issues(
+        self, full_name: str, *, state: str = "all", per_page: int = 30, page: int = 1
+    ) -> list[dict[str, Any]]:
+        bounded = max(1, min(100, int(per_page)))
+        bounded_page = max(1, int(page))
+        data = self._request(
+            "GET",
+            f"/repos/{full_name}/issues",
+            params={
+                "state": state,
+                "per_page": bounded,
+                "page": bounded_page,
+                "sort": "created",
+                "direction": "desc",
+            },
+        )
+        if not isinstance(data, list):
+            return []
+        return [dict(item) for item in data if isinstance(item, dict)]
+
     def merge_pull_request(
         self,
         full_name: str,

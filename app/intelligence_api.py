@@ -10,7 +10,12 @@ from pydantic import BaseModel, Field
 
 from app.auth import require_repo_access
 from core.ids import new_ulid
-from core.intelligence.feedback import summarize_feedback
+from core.intelligence.feedback import (
+    DEFAULT_FEEDBACK_WINDOW,
+    reconcile_advisory_suggestions,
+    record_suggestion_decision,
+    summarize_feedback,
+)
 from core.intelligence.health import summarize_contributors
 from core.intelligence.jobs import (
     INTELLIGENCE_JOB_TYPES,
@@ -467,10 +472,18 @@ def list_feedback(
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     require_repo_access(request, repo_id, write=False)
+    store = request.app.state.store
     rows, total = _query_prefix_page(
-        request.app.state.store, f"REPO#{repo_id}", "INTEL#FEEDBACK#", limit=limit, offset=offset
+        store, f"REPO#{repo_id}", "INTEL#FEEDBACK#", limit=limit, offset=offset
     )
-    summary = summarize_feedback(rows)
+    # Aggregate advisory suggestions over a bounded repo-wide recent window (never page-sliced).
+    window_rows, _ = _query_prefix_page(
+        store, f"REPO#{repo_id}", "INTEL#FEEDBACK#", limit=DEFAULT_FEEDBACK_WINDOW, offset=0
+    )
+    suggestions = reconcile_advisory_suggestions(
+        store, repo_id=repo_id, feedback_window=window_rows
+    )
+    summary = summarize_feedback(rows, repo_id=repo_id, suggestions=suggestions)
     return {**summary, "total": total, "limit": limit, "offset": offset}
 
 
@@ -481,6 +494,7 @@ def record_feedback(
     body: FeedbackRequest,
 ) -> dict[str, Any]:
     session, _ = require_repo_access(request, repo_id, min_role="write")
+    store = request.app.state.store
     fid = new_ulid()
     record = {
         "PK": f"REPO#{repo_id}",
@@ -493,5 +507,127 @@ def record_feedback(
         "note": body.note,
         "created_at": utc_now().isoformat(),
     }
-    request.app.state.store.put_item(record)
+    store.put_item(record)
+    window_rows, _ = _query_prefix_page(
+        store, f"REPO#{repo_id}", "INTEL#FEEDBACK#", limit=DEFAULT_FEEDBACK_WINDOW, offset=0
+    )
+    reconcile_advisory_suggestions(store, repo_id=repo_id, feedback_window=window_rows)
     return {"ok": True, "feedback": record}
+
+
+class SuggestionDecisionRequest(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+_VALID_SUGGESTION_STATUSES = frozenset({"draft", "approved", "rejected"})
+_SUGGESTIONS_FILTER_WINDOW = 200
+
+
+@router.get("/suggestions")
+def list_suggestions(
+    request: Request,
+    repo_id: str,
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    require_repo_access(request, repo_id, write=False)
+    store = request.app.state.store
+    if status is not None:
+        normalized_status = status.strip().lower()
+        if normalized_status not in _VALID_SUGGESTION_STATUSES:
+            raise HTTPException(status_code=400, detail="invalid_suggestion_status")
+        # Filter within a bounded repo-wide window BEFORE pagination so totals match pages.
+        window_rows, raw_total = _query_prefix_page(
+            store, f"REPO#{repo_id}", "INTEL#SUGGEST#", limit=_SUGGESTIONS_FILTER_WINDOW, offset=0
+        )
+        matching = [r for r in window_rows if str(r.get("status") or "") == normalized_status]
+        filtered_total = len(matching)
+        page_rows = matching[offset : offset + limit]
+        return {
+            "suggestions": page_rows,
+            "policyMutationMode": "advisory_only",
+            "autoApplyAllowed": False,
+            "total": filtered_total,
+            "windowTruncated": raw_total > _SUGGESTIONS_FILTER_WINDOW,
+            "limit": limit,
+            "offset": offset,
+        }
+    rows, total = _query_prefix_page(
+        store, f"REPO#{repo_id}", "INTEL#SUGGEST#", limit=limit, offset=offset
+    )
+    return {
+        "suggestions": rows,
+        "policyMutationMode": "advisory_only",
+        "autoApplyAllowed": False,
+        "total": total,
+        "windowTruncated": False,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/suggestions/{suggestion_id}")
+def get_suggestion(
+    request: Request,
+    repo_id: str,
+    suggestion_id: str,
+) -> dict[str, Any]:
+    require_repo_access(request, repo_id, write=False)
+    store = request.app.state.store
+    item = store.get_item(f"REPO#{repo_id}", f"INTEL#SUGGEST#{suggestion_id}", consistent_read=True)
+    if not isinstance(item, dict):
+        raise HTTPException(status_code=404, detail="suggestion_not_found")
+    audit_rows, _ = _query_prefix_page(
+        store, f"REPO#{repo_id}", f"INTEL#SUGGEST_AUDIT#{suggestion_id}#", limit=100, offset=0
+    )
+    return {
+        "suggestion": item,
+        "audit": audit_rows,
+        "policyMutationMode": "advisory_only",
+        "autoApplyAllowed": False,
+    }
+
+
+@router.post("/suggestions/{suggestion_id}/approve")
+def approve_suggestion(
+    request: Request,
+    repo_id: str,
+    suggestion_id: str,
+    body: SuggestionDecisionRequest,
+) -> dict[str, Any]:
+    session, _ = require_repo_access(request, repo_id, min_role="write")
+    try:
+        result = record_suggestion_decision(
+            request.app.state.store,
+            repo_id=repo_id,
+            suggestion_id=suggestion_id,
+            decision="approved",
+            actor=session.github_login,
+            note=body.note,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="suggestion_not_found") from exc
+    return {"ok": True, **result}
+
+
+@router.post("/suggestions/{suggestion_id}/reject")
+def reject_suggestion(
+    request: Request,
+    repo_id: str,
+    suggestion_id: str,
+    body: SuggestionDecisionRequest,
+) -> dict[str, Any]:
+    session, _ = require_repo_access(request, repo_id, min_role="write")
+    try:
+        result = record_suggestion_decision(
+            request.app.state.store,
+            repo_id=repo_id,
+            suggestion_id=suggestion_id,
+            decision="rejected",
+            actor=session.github_login,
+            note=body.note,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="suggestion_not_found") from exc
+    return {"ok": True, **result}

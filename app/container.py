@@ -14,6 +14,7 @@ from app.auth import AuthStore, InMemoryAuthStore, PostgresAuthStore
 from app.github_auth import InstallationTokenProvider
 from app.settings import AppSettings
 from app.worker import DurableJobWorker, build_default_processor
+from core.email_provider import EmailProvider, NoopEmailProvider, ResendEmailProvider
 from core.errors import ExternalServiceError
 from core.gemini_client import GeminiLLMClient
 from core.job_queue import PostgresJobQueue
@@ -72,6 +73,17 @@ def build_llm_client(settings: AppSettings) -> Any | None:
     raise ExternalServiceError(f"Unsupported REPOPILOT_LLM_PROVIDER: '{provider}'")
 
 
+def build_email_provider(settings: AppSettings) -> EmailProvider:
+    """Build configured email provider (disabled no-op by default)."""
+    if settings.email_notifications_enabled and settings.resend_api_key.strip():
+        return ResendEmailProvider(
+            api_key=settings.resend_api_key,
+            from_address=settings.email_from,
+            enabled=True,
+        )
+    return NoopEmailProvider()
+
+
 @dataclass
 class BackendContainer:
     """Owns initialized backend services and supports deterministic shutdown."""
@@ -89,6 +101,7 @@ class BackendContainer:
     auth_store: AuthStore | None = None
     notification_store: NotificationStore | None = None
     notification_service: NotificationService | None = None
+    email_provider: EmailProvider | None = None
     token_cipher: TokenCipher | None = None
 
     def close(self) -> None:
@@ -154,13 +167,18 @@ def build_container(
             private_key_pem=settings.github_app_private_key,
         )
 
+    active_email_provider = build_email_provider(settings)
     active_notif_store: NotificationStore = (
         PostgresNotificationStore(active_pool)
         if active_pool is not None
         else InMemoryNotificationStore()
     )
     active_notif_service = NotificationService(
-        active_notif_store, webhook_url=settings.notification_webhook_url
+        active_notif_store,
+        webhook_url=settings.notification_webhook_url,
+        email_provider=active_email_provider,
+        email_to=settings.email_to,
+        email_enabled=settings.email_notifications_enabled,
     )
     active_cipher: TokenCipher | None = (
         TokenCipher(settings.token_encryption_key)
@@ -186,6 +204,10 @@ def build_container(
             bot_login=settings.bot_login,
             job_queue=active_queue,
             notification_service=active_notif_service,
+            email_provider=active_email_provider,
+            email_to=settings.email_to,
+            email_notifications_enabled=settings.email_notifications_enabled,
+            digest_github_issue_enabled=settings.digest_github_issue_enabled,
             sandbox_execution_enabled=settings.sandbox_execution_enabled,
             merge_executor_enabled=settings.merge_executor_enabled,
         )
@@ -217,5 +239,6 @@ def build_container(
         auth_store=active_auth,
         notification_store=active_notif_store,
         notification_service=active_notif_service,
+        email_provider=active_email_provider,
         token_cipher=active_cipher,
     )

@@ -60,7 +60,7 @@ class InMemoryNotificationStore:
         target: str,
     ) -> bool:
         existing = self._rows.get(dedup_key)
-        if existing is not None and existing["status"] in {"sent", "pending"}:
+        if existing is not None and existing["status"] != "failed":
             return False
         now_iso = datetime.now(tz=UTC).isoformat()
         if existing is None:
@@ -222,7 +222,7 @@ def send_webhook_notification(
 
 
 class NotificationService:
-    """Idempotent notification dispatcher supporting HTTPS webhook & delivery tracking."""
+    """Idempotent notification dispatcher supporting HTTPS webhook & optional email."""
 
     def __init__(
         self,
@@ -230,14 +230,64 @@ class NotificationService:
         *,
         webhook_url: str = "",
         transport: httpx.BaseTransport | None = None,
+        email_provider: Any | None = None,
+        email_to: str = "",
+        email_enabled: bool = False,
     ) -> None:
         self._store = store
         self._webhook_url = webhook_url.strip()
         self._transport = transport
+        self._email_provider = email_provider
+        self._email_to = (email_to or "").strip()
+        self._email_enabled = bool(email_enabled)
 
     @property
     def webhook_configured(self) -> bool:
         return bool(self._webhook_url and _is_safe_webhook_url(self._webhook_url))
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self._email_enabled and self._email_provider is not None and self._email_to)
+
+    def _notify_email(
+        self,
+        *,
+        repo_id: str,
+        event_kind: str,
+        dedup_key: str,
+        title: str,
+        summary: str,
+        target: str,
+    ) -> str:
+        if not self.email_configured:
+            return "skipped_disabled"
+        email_dedup = f"email:{dedup_key}"
+        claimed = self._store.claim_delivery(
+            repo_id=repo_id,
+            channel="email",
+            event_kind=event_kind,
+            dedup_key=email_dedup,
+            target=target or "default",
+        )
+        if not claimed:
+            return "duplicate_skipped"
+        assert self._email_provider is not None
+        try:
+            res = self._email_provider.send_email(
+                to_address=self._email_to,
+                subject=f"[RepoPilot] {title}",
+                text_body=f"{title}\n\nRepository: {repo_id}\nEvent: {event_kind}\n\n{summary}",
+                idempotency_key=email_dedup,
+            )
+            if res.sent:
+                self._store.mark_delivery(email_dedup, status="sent")
+                return "sent"
+            status = "failed" if res.retryable else str(res.status or "permanent_failed")
+            self._store.mark_delivery(email_dedup, status=status, error=res.error)
+            return status
+        except Exception as exc:  # noqa: BLE001 - record sanitized error type for retry
+            self._store.mark_delivery(email_dedup, status="failed", error=type(exc).__name__)
+            return "failed"
 
     def notify(
         self,
@@ -249,29 +299,42 @@ class NotificationService:
         summary: str,
         target: str = "",
     ) -> str:
-        if not self.webhook_configured:
-            return "skipped_unconfigured"
-        claimed = self._store.claim_delivery(
+        webhook_status = "skipped_unconfigured"
+        if self.webhook_configured:
+            claimed = self._store.claim_delivery(
+                repo_id=repo_id,
+                channel="webhook",
+                event_kind=event_kind,
+                dedup_key=dedup_key,
+                target=target or "default",
+            )
+            if not claimed:
+                webhook_status = "duplicate_skipped"
+            else:
+                try:
+                    send_webhook_notification(
+                        self._webhook_url,
+                        event_kind=event_kind,
+                        repo_id=repo_id,
+                        title=title,
+                        summary=summary,
+                        target=target,
+                        transport=self._transport,
+                    )
+                    self._store.mark_delivery(dedup_key, status="sent")
+                    webhook_status = "sent"
+                except Exception as exc:  # noqa: BLE001 - record sanitized error type for retry
+                    self._store.mark_delivery(dedup_key, status="failed", error=type(exc).__name__)
+                    webhook_status = "failed"
+
+        email_status = self._notify_email(
             repo_id=repo_id,
-            channel="webhook",
             event_kind=event_kind,
             dedup_key=dedup_key,
-            target=target or "default",
+            title=title,
+            summary=summary,
+            target=target,
         )
-        if not claimed:
-            return "duplicate_skipped"
-        try:
-            send_webhook_notification(
-                self._webhook_url,
-                event_kind=event_kind,
-                repo_id=repo_id,
-                title=title,
-                summary=summary,
-                target=target,
-                transport=self._transport,
-            )
-            self._store.mark_delivery(dedup_key, status="sent")
-            return "sent"
-        except Exception as exc:  # noqa: BLE001 - record sanitized error type for retry
-            self._store.mark_delivery(dedup_key, status="failed", error=type(exc).__name__)
-            return "failed"
+        if self.webhook_configured:
+            return webhook_status
+        return email_status if self.email_configured else "skipped_unconfigured"

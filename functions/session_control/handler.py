@@ -107,6 +107,7 @@ def handle_slash_command(
     store: DynamoDBStore,
     object_store: ObjectStore,
     gh_read: GitHubReadClient,
+    digest_delivery_fn: Any | None = None,
 ) -> CommandResult:
     """Authorise and execute a RepoPilot slash command."""
     parsed = parse_slash_command(comment_body)
@@ -243,9 +244,25 @@ def handle_slash_command(
                             "created_at": utc_now().isoformat(),
                         }
                     )
+                    digest_md: str | None = res.markdown
                 except Exception:
                     store.delete_item(d_pk, d_sk)
                     raise
+            else:
+                existing_d = store.get_item(d_pk, d_sk, consistent_read=True) or {}
+                s3_key = str(existing_d.get("s3_key") or "")
+                digest_md = (
+                    object_store.get_text(s3_key)
+                    if (s3_key and existing_d.get("status") == "done")
+                    else None
+                )
+            if digest_delivery_fn is not None and digest_md:
+                digest_delivery_fn(
+                    repo_id=repo_id,
+                    session_id=active_session_id,
+                    title=f"Welcome-back digest — {utc_now().date().isoformat()}",
+                    markdown_body=digest_md,
+                )
         except Exception as exc:  # noqa: BLE001 - digest failure must not block ending session
             from core.logging import get_logger, log_event
 

@@ -58,9 +58,43 @@ export function getApiBaseUrl(): string {
 }
 
 let _csrfToken = "";
+let _unauthorizedHandler: (() => void) | null = null;
+let _unauthorizedNotified = false;
 
 export function setCsrfToken(token: string): void {
   _csrfToken = token;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  _unauthorizedHandler = handler;
+  _unauthorizedNotified = false;
+}
+
+export function resetUnauthorizedNotification(): void {
+  _unauthorizedNotified = false;
+}
+
+export function sanitizeNextPath(raw: string | null | undefined): string {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
+    return "/";
+  }
+  if (raw === "/login" || raw.startsWith("/login?")) {
+    return "/";
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 32 || code === 127) return "/";
+  }
+  return raw;
+}
+
+export function buildExpiredLoginPath(currentRoute: string | null | undefined): string {
+  const raw = currentRoute || "/";
+  if (raw === "/login" || raw.startsWith("/login?")) {
+    return "";
+  }
+  const safe = sanitizeNextPath(raw);
+  return `/login?expired=1&next=${encodeURIComponent(safe)}`;
 }
 
 async function requestJson<T>(
@@ -89,13 +123,24 @@ async function requestJson<T>(
     } catch {
       // keep status text
     }
+    if (resp.status === 401 && path !== "/api/auth/me" && _unauthorizedHandler) {
+      _csrfToken = "";
+      if (!_unauthorizedNotified) {
+        _unauthorizedNotified = true;
+        _unauthorizedHandler();
+      }
+    }
     throw new ApiError(resp.status, detail);
+  }
+  if (path === "/api/auth/me") {
+    _unauthorizedNotified = false;
   }
   return (await resp.json()) as T;
 }
 
 export function getGitHubLoginUrl(nextPath = "/"): string {
-  return `${getApiBaseUrl()}/api/auth/login?next=${encodeURIComponent(nextPath)}`;
+  const safe = sanitizeNextPath(nextPath);
+  return `${getApiBaseUrl()}/api/auth/login?next=${encodeURIComponent(safe)}`;
 }
 
 /**

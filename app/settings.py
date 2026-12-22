@@ -82,6 +82,12 @@ class AppSettings(BaseSettings):
     merge_executor_require_distinct_approver: bool = Field(
         default=True, alias="MERGE_EXECUTOR_REQUIRE_DISTINCT_APPROVER"
     )
+    # Optional digest delivery channels (both disabled by default)
+    digest_github_issue_enabled: bool = Field(default=False, alias="DIGEST_GITHUB_ISSUE_ENABLED")
+    email_notifications_enabled: bool = Field(default=False, alias="EMAIL_NOTIFICATIONS_ENABLED")
+    resend_api_key: str = Field(default="", alias="RESEND_API_KEY")
+    email_from: str = Field(default="", alias="EMAIL_FROM")
+    email_to: str = Field(default="", alias="EMAIL_TO")
 
     def missing_production_vars(self) -> list[str]:
         """Return names of missing required environment variables in production."""

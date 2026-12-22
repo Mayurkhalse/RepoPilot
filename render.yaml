@@ -19,6 +19,19 @@ services:
         value: "false"
       - key: MERGE_EXECUTOR_ENABLED
         value: "false"
+      - key: MERGE_EXECUTOR_REQUIRE_DISTINCT_APPROVER
+        value: "true"
+      # Optional Digest Delivery Channels (both disabled by default)
+      - key: DIGEST_GITHUB_ISSUE_ENABLED
+        value: "false"
+      - key: EMAIL_NOTIFICATIONS_ENABLED
+        value: "false"
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_TO
+        sync: false
       - key: WORKER_ENABLED
         value: "true"
       - key: WORKER_POLL_SECONDS

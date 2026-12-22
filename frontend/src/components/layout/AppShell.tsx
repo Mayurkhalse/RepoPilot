@@ -55,6 +55,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   } = useRepoPilot();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  if (pathname === "/login") {
+    return (
+      <div className="min-h-screen bg-canvas px-4 py-8 text-fg">
+        {children}
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-fg">
       {/* Top Bar */}

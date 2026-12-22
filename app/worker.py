@@ -173,6 +173,10 @@ def build_default_processor(
     bot_login: str = "",
     job_queue: Any | None = None,
     notification_service: Any | None = None,
+    email_provider: Any | None = None,
+    email_to: str = "",
+    email_notifications_enabled: bool = False,
+    digest_github_issue_enabled: bool = False,
     sandbox_execution_enabled: bool = False,
     merge_executor_enabled: bool = False,
 ) -> JobProcessor:
@@ -378,6 +382,41 @@ def build_default_processor(
         ]
         agent_deps = AgentDependencies(bedrock=llm_client, store=store)
 
+        def _issues_permission_preflight(inst_id: int) -> dict[str, bool]:
+            from core.digest_delivery import check_installation_issues_write_permission
+
+            return check_installation_issues_write_permission(
+                inst_id,
+                token_provider=token_provider,
+                github_app_id=github_app_id,
+                github_app_private_key=github_app_private_key,
+            )
+
+        def _digest_delivery_fn(
+            *, repo_id: str, session_id: str, title: str, markdown_body: str
+        ) -> dict[str, Any]:
+            from core.digest_delivery import dispatch_digest_deliveries
+
+            def _gh_issue_write_factory(rid: str, inst_id: int) -> Any:
+                verify_repo_installation_binding(store, rid, inst_id)
+                return _make_client(inst_id, {"metadata": "read", "issues": "write"})
+
+            return dispatch_digest_deliveries(
+                store=store,
+                repo_id=repo_id,
+                session_id=session_id,
+                title=title,
+                markdown_body=markdown_body,
+                email_provider=email_provider,
+                email_to=email_to,
+                email_notifications_enabled=email_notifications_enabled,
+                digest_github_issue_enabled=digest_github_issue_enabled,
+                gh_write_factory=_gh_issue_write_factory
+                if (token_provider is not None or (github_app_id and github_app_private_key))
+                else None,
+                permission_preflight=_issues_permission_preflight,
+            )
+
         def _session_invoker(payload: dict[str, Any]) -> dict[str, Any]:
             repo_id = str(payload["repo_id"])
             inst_id = int(payload["installation_id"])
@@ -397,6 +436,7 @@ def build_default_processor(
                         store=store,
                         object_store=object_store,
                         gh_read=gh_read,
+                        digest_delivery_fn=_digest_delivery_fn,
                     )
                     return {"ok": True, "handled": res.handled, "message": res.message}
                 finally:

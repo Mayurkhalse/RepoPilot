@@ -76,6 +76,8 @@ def create_app(
         app.state.auth_store = container.auth_store
         app.state.notification_store = container.notification_store
         app.state.notification_service = container.notification_service
+        app.state.email_provider = container.email_provider
+        app.state.token_provider = container.token_provider
         app.state.token_cipher = container.token_cipher
         app.state.oauth_exchange_fn = oauth_exchange_fn
         if perm_checker is not None:
@@ -212,14 +214,16 @@ def create_app(
         if not repo_id and event_name not in {"installation", "installation_repositories"}:
             return JSONResponse(status_code=400, content={"error": "missing_repository_id"})
 
-        # M-1: Persist passive merge correlation metadata regardless of holiday mode so
+        # M-1 + F15: Persist passive merge correlation metadata regardless of holiday mode so
         # subsequent CI failures (which bypass session gating) can correlate reliably.
+        # Also backfill if a failing CI event arrived out-of-order BEFORE the merge webhook.
         if repo_id and event_name == "pull_request" and payload.get("action") == "closed":
             pr_obj = payload.get("pull_request") or {}
             merge_sha = str(pr_obj.get("merge_commit_sha") or "")
             pr_num = int(pr_obj.get("number") or 0)
             if pr_obj.get("merged") is True and merge_sha and pr_num > 0:
                 try:
+                    from core.intelligence.jobs import enqueue_intelligence_job
                     from core.models import utc_now
 
                     head_obj = pr_obj.get("head") or {}
@@ -237,6 +241,25 @@ def create_app(
                         },
                         if_not_exists=True,
                     )
+                    early_ci = active_store.get_item(
+                        f"REPO#{repo_id}",
+                        f"INTEL#CI_FAIL#{merge_sha}",
+                        consistent_read=True,
+                    )
+                    if early_ci:
+                        enqueue_intelligence_job(
+                            active_queue,
+                            job_type="post_merge_evaluation",
+                            repo_id=repo_id,
+                            dedup_key=f"intel#postmerge#{repo_id}#{merge_sha}",
+                            payload={
+                                "pr_number": pr_num,
+                                "merge_sha": merge_sha,
+                                "failure_sha": merge_sha,
+                                "ci_conclusion": str(early_ci.get("conclusion") or "failure"),
+                            },
+                            trigger="webhook:pull_request_backfill",
+                        )
                 except Exception as exc:  # noqa: BLE001 - never block webhook intake
                     log_event(
                         _logger,
@@ -325,6 +348,20 @@ def create_app(
                                     "ci_conclusion": conclusion,
                                 },
                                 trigger=f"webhook:{event_name}",
+                            )
+                        else:
+                            from core.models import utc_now
+
+                            active_store.put_item(
+                                {
+                                    "PK": f"REPO#{repo_id}",
+                                    "SK": f"INTEL#CI_FAIL#{head_sha}",
+                                    "repoId": repo_id,
+                                    "headSha": head_sha,
+                                    "conclusion": conclusion,
+                                    "created_at": utc_now().isoformat(),
+                                },
+                                if_not_exists=True,
                             )
             except Exception as exc:  # noqa: BLE001 - never fail accepted webhook
                 log_event(
