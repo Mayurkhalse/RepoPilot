@@ -11,6 +11,20 @@ import type { ActivityEvent } from "@/types/repopilot";
 export default function ActivityPage() {
   const { selectedRepo, globalSearch, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [events, setEvents] = useState<ActivityEvent[]>([]);
+  const [jobs, setJobs] = useState<
+    Array<{
+      id: number;
+      groupKey: string;
+      status: string;
+      attempts: number;
+      maxAttempts: number;
+      lastError: string | null;
+      createdAt: string;
+      updatedAt: string;
+      eventName: string;
+    }>
+  >([]);
+  const [tab, setTab] = useState<"events" | "jobs">("events");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -20,6 +34,7 @@ export default function ActivityPage() {
   useEffect(() => {
     if (!selectedRepo.repoId) {
       setEvents([]);
+      setJobs([]);
       setLoading(false);
       setError(null);
       return;
@@ -27,10 +42,17 @@ export default function ActivityPage() {
     let active = true;
     setLoading(true);
     setError(null);
-    repoPilotApi
-      .listActivity(selectedRepo.repoId)
-      .then((rows) => {
-        if (active) setEvents(rows);
+    Promise.all([
+      repoPilotApi.listActivity(selectedRepo.repoId),
+      mockMode
+        ? Promise.resolve({ jobs: [] })
+        : repoPilotApi.listRepoJobs(selectedRepo.repoId).catch(() => ({ jobs: [] })),
+    ])
+      .then(([rows, jobRes]) => {
+        if (active) {
+          setEvents(rows);
+          setJobs(jobRes.jobs);
+        }
       })
       .catch((err: unknown) => {
         if (active) {
@@ -44,7 +66,7 @@ export default function ActivityPage() {
     return () => {
       active = false;
     };
-  }, [selectedRepo.repoId]);
+  }, [mockMode, selectedRepo.repoId]);
 
   const filtered = useMemo(() => {
     const q = (search || globalSearch).trim().toLowerCase();
@@ -142,13 +164,63 @@ export default function ActivityPage() {
 
       <Card>
         <CardHeader>
-          <span>{filtered.length} event(s)</span>
+          <div className="flex items-center gap-4 text-xs">
+            <button
+              type="button"
+              onClick={() => setTab("events")}
+              className={
+                tab === "events" ? "font-semibold text-fg" : "font-normal text-fg-muted hover:text-fg"
+              }
+            >
+              Audit events ({filtered.length})
+            </button>
+            {!mockMode && (
+              <button
+                type="button"
+                onClick={() => setTab("jobs")}
+                className={
+                  tab === "jobs" ? "font-semibold text-fg" : "font-normal text-fg-muted hover:text-fg"
+                }
+              >
+                Worker jobs & DLQ ({jobs.length})
+              </button>
+            )}
+          </div>
         </CardHeader>
         {loading ? (
           <div className="space-y-3 p-4">
             <Skeleton className="h-12 w-full" />
             <Skeleton className="h-12 w-full" />
           </div>
+        ) : tab === "jobs" ? (
+          jobs.length === 0 ? (
+            <div className="p-4">
+              <EmptyState
+                icon={<Activity className="h-6 w-6" />}
+                title="No jobs recorded"
+                description="Durable PostgreSQL jobs for this repository will appear here."
+              />
+            </div>
+          ) : (
+            <ul className="divide-y divide-border-muted text-xs">
+              {jobs.map((j) => (
+                <li key={j.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                  <div>
+                    <p className="font-mono text-fg">
+                      #{j.id} · {j.eventName || "event"} · {j.groupKey}
+                    </p>
+                    <p className="text-[11px] text-fg-subtle">
+                      attempts {j.attempts}/{j.maxAttempts}
+                      {j.lastError ? ` · error: ${j.lastError}` : ""}
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-canvas-inset px-2 py-0.5 font-medium text-fg">
+                    {j.status}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )
         ) : filtered.length === 0 ? (
           <div className="p-4">
             <EmptyState

@@ -219,10 +219,180 @@ export const repoPilotApi = {
     });
   },
 
-  async vetoPr(repoId: string, prNumber: number, reason = "Vetoed from dashboard"): Promise<{ ok: boolean }> {
+  async vetoPr(repoId: string, prNumber: number, reason = "Vetoed from dashboard"): Promise<{ ok: boolean; vetoedJobs?: number; inFlightWarning?: string | null }> {
     return requestJson(`/api/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/veto`, {
       method: "POST",
       body: JSON.stringify({ reason }),
+    });
+  },
+
+  async getPolicyWithMeta(repoId: string): Promise<{
+    policy: Record<string, unknown>;
+    source: string;
+    version: number;
+    updatedBy: string;
+    updatedAt: string;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/policy`);
+  },
+
+  async getRepoStatus(repoId: string): Promise<{
+    repoId: string;
+    fullName: string;
+    workerRunning: boolean;
+    sessionActive: boolean;
+    incidentLevel: number;
+    breakerTripped: boolean;
+    mergeExecutionEnabled: boolean;
+    queue: { available: boolean; pending: number; running: number; done: number; dead: number };
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/status`);
+  },
+
+  async listRepoJobs(
+    repoId: string,
+    status = ""
+  ): Promise<{
+    jobs: Array<{
+      id: number;
+      groupKey: string;
+      status: string;
+      attempts: number;
+      maxAttempts: number;
+      lastError: string | null;
+      createdAt: string;
+      updatedAt: string;
+      eventName: string;
+    }>;
+    stats: {
+      available: boolean;
+      pending: number;
+      running: number;
+      done: number;
+      dead: number;
+      lastSuccessAt: string | null;
+      oldestPendingAt: string | null;
+    };
+    total: number;
+  }> {
+    const q = status ? `?status=${encodeURIComponent(status)}` : "";
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/jobs${q}`);
+  },
+
+  async listApprovals(repoId: string): Promise<{
+    approvals: Array<{
+      repoId: string;
+      prNumber: number;
+      title: string;
+      headSha: string;
+      ciStatus: string;
+      guardVerdict: string;
+      approvals: Array<{ user: string | null; headSha: string | null; approvedAt: string | null }>;
+      vetoed: boolean;
+      mergeExecutionEnabled: boolean;
+      updatedAt: string;
+    }>;
+    total: number;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/approvals`);
+  },
+
+  async listDigests(repoId: string): Promise<{
+    digests: Array<{
+      session_id?: string;
+      s3_key?: string;
+      event_count?: number;
+      status?: string;
+      created_at?: string;
+    }>;
+    total: number;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/digests`);
+  },
+
+  async generateDigest(
+    repoId: string,
+    sessionId: string
+  ): Promise<{ ok: boolean; digest: { sessionId: string; s3Key: string; status: string; idempotentHit?: boolean } }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/digests/${encodeURIComponent(sessionId)}`,
+      { method: "POST" }
+    );
+  },
+
+  async listIncidents(repoId: string): Promise<{
+    active: { incident_id?: string; level?: number; trigger?: string; created_at?: string } | null;
+    history: Array<{ incident_id?: string; level?: number; trigger?: string; created_at?: string }>;
+    total: number;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/incidents`);
+  },
+
+  async declareIncident(
+    repoId: string,
+    level: number,
+    trigger: string
+  ): Promise<{ ok: boolean; incidentId: string; level: number }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/incidents`, {
+      method: "POST",
+      body: JSON.stringify({ level, trigger }),
+    });
+  },
+
+  async listNotifications(repoId: string): Promise<{
+    deliveries: Array<{
+      id: number;
+      channel: string;
+      eventKind: string;
+      target: string;
+      status: string;
+      attempts: number;
+      lastError: string | null;
+      createdAt: string;
+    }>;
+    total: number;
+    webhookConfigured: boolean;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/notifications`);
+  },
+
+  async getNotificationPrefs(repoId: string): Promise<{
+    preferences: {
+      repoId: string;
+      digestIssueEnabled: boolean;
+      digestWebhookEnabled: boolean;
+      incidentWebhookEnabled: boolean;
+      approvalWebhookEnabled: boolean;
+      updatedBy: string;
+      updatedAt: string;
+    };
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/notifications/preferences`);
+  },
+
+  async updateNotificationPrefs(
+    repoId: string,
+    prefs: {
+      digest_issue_enabled: boolean;
+      digest_webhook_enabled: boolean;
+      incident_webhook_enabled: boolean;
+      approval_webhook_enabled: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    preferences: {
+      repoId: string;
+      digestIssueEnabled: boolean;
+      digestWebhookEnabled: boolean;
+      incidentWebhookEnabled: boolean;
+      approvalWebhookEnabled: boolean;
+      updatedBy: string;
+      updatedAt: string;
+    };
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/notifications/preferences`, {
+      method: "PUT",
+      body: JSON.stringify(prefs),
     });
   },
 };

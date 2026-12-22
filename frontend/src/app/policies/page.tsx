@@ -148,6 +148,12 @@ export default function PoliciesPage() {
   } = useRepoPilot();
   const [livePolicy, setLivePolicy] = useState<PolicyConfig | null>(null);
   const [rawBackendConfig, setRawBackendConfig] = useState<BackendConfig | null>(null);
+  const [policyMeta, setPolicyMeta] = useState<{
+    source: string;
+    version: number;
+    updatedBy: string;
+    updatedAt: string;
+  } | null>(null);
   const [loading, setLoading] = useState(!mockMode);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -176,12 +182,18 @@ export default function PoliciesPage() {
     setLoading(true);
     setError(null);
     repoPilotApi
-      .getPolicy(selectedRepo.repoId)
+      .getPolicyWithMeta(selectedRepo.repoId)
       .then((res) => {
         if (!active) return;
-        const raw = res as unknown as BackendConfig;
+        const raw = res.policy;
         setRawBackendConfig(raw);
         setLivePolicy(fromBackendConfig(selectedRepo.repoId, raw));
+        setPolicyMeta({
+          source: res.source,
+          version: res.version,
+          updatedBy: res.updatedBy,
+          updatedAt: res.updatedAt,
+        });
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -325,6 +337,12 @@ export default function PoliciesPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {policyMeta && !mockMode && (
+            <Badge>
+              v{policyMeta.version} · {policyMeta.source}
+              {policyMeta.updatedBy ? ` · by ${policyMeta.updatedBy}` : ""}
+            </Badge>
+          )}
           {isDirty && <Badge tone="attention">Unsaved changes</Badge>}
           {mockMode && <Badge>Mock state only</Badge>}
         </div>

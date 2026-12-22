@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { FileCode, GitMerge, GitPullRequest, Search, ShieldAlert, X } from "lucide-react";
 import { useRepoPilot } from "@/hooks/useRepoPilot";
 import { repoPilotApi } from "@/lib/api/client";
-import { Badge, Card, CardHeader, EmptyState, Skeleton } from "@/components/ui/primitives";
+import { Badge, Button, Card, CardHeader, EmptyState, Skeleton } from "@/components/ui/primitives";
 import {
   CIStatusBadge,
   PolicyDecisionPanel,
@@ -14,14 +14,72 @@ import { formatRelativeTime, shortSha } from "@/lib/utils/format";
 import type { PullRequestItem } from "@/types/repopilot";
 
 export default function PullRequestsPage() {
-  const { selectedRepo, globalSearch, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
+  const { selectedRepo, globalSearch, mockMode, authLoading, authUser, loginUrl, pushToast } =
+    useRepoPilot();
   const [prs, setPrs] = useState<PullRequestItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [riskFilter, setRiskFilter] = useState("all");
   const [stateFilter, setStateFilter] = useState("all");
   const [selectedPr, setSelectedPr] = useState<PullRequestItem | null>(null);
+
+  const reloadPrs = async () => {
+    if (!selectedRepo.repoId) return;
+    const rows = await repoPilotApi.listPullRequests(selectedRepo.repoId);
+    setPrs(rows);
+    if (selectedPr) {
+      const updated = rows.find((r) => r.number === selectedPr.number) ?? null;
+      setSelectedPr(updated);
+    }
+  };
+
+  async function handleApprove(pr: PullRequestItem) {
+    if (mockMode) return;
+    setActionBusy(true);
+    setError(null);
+    try {
+      const res = await repoPilotApi.approvePr(selectedRepo.repoId, pr.number, pr.headSha);
+      pushToast({
+        tone: "success",
+        title: `Approval recorded for PR #${pr.number}`,
+        description: `SHA ${res.headSha.slice(0, 8)} (auto-merge remains disabled).`,
+      });
+      await reloadPrs();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Approval failed";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Approval failed", description: msg });
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleVeto(pr: PullRequestItem) {
+    if (mockMode) return;
+    setActionBusy(true);
+    setError(null);
+    try {
+      const res = await repoPilotApi.vetoPr(
+        selectedRepo.repoId,
+        pr.number,
+        "Vetoed from dashboard"
+      );
+      pushToast({
+        tone: "warning",
+        title: `Veto recorded for PR #${pr.number}`,
+        description: res.inFlightWarning ?? `${res.vetoedJobs ?? 0} pending job(s) vetoed.`,
+      });
+      await reloadPrs();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Veto failed";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Veto failed", description: msg });
+    } finally {
+      setActionBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!selectedRepo.repoId) {
@@ -239,10 +297,57 @@ export default function PullRequestsPage() {
               </div>
             </Card>
 
-            <PolicyDecisionPanel
-              decision={selectedPr.policyDecision}
-              title="Authoritative merge eligibility"
-            />
+                <PolicyDecisionPanel
+                  decision={selectedPr.policyDecision}
+                  title="Authoritative merge eligibility"
+                />
+
+                {!mockMode && (
+                  <Card>
+                    <CardHeader>Maintainer actions</CardHeader>
+                    <div className="space-y-2 p-4 text-xs">
+                      <p className="text-fg-muted">
+                        Approvals are bound to exact HEAD SHA{" "}
+                        <code className="rounded bg-canvas-inset px-1 font-mono">
+                          {shortSha(selectedPr.headSha)}
+                        </code>
+                        . Merge execution stays disabled in this deployment.
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={actionBusy || !selectedPr.headSha}
+                          onClick={() => void handleApprove(selectedPr)}
+                        >
+                          {actionBusy ? "Working…" : "Approve SHA"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={actionBusy}
+                          onClick={() => void handleVeto(selectedPr)}
+                        >
+                          {actionBusy ? "Working…" : "Veto PR"}
+                        </Button>
+                      </div>
+                      {selectedPr.approvals && selectedPr.approvals.length > 0 && (
+                        <div className="border-t border-border-muted pt-2">
+                          <p className="font-semibold text-fg">Recorded approvals</p>
+                          <ul className="mt-1 space-y-1 text-fg-muted">
+                            {selectedPr.approvals.map((a, idx) => (
+                              <li key={`${a.user ?? "u"}-${idx}`}>
+                                <strong>{a.user ?? "unknown"}</strong> ·{" "}
+                                <code className="font-mono">{shortSha(a.headSha ?? "")}</code>
+                                {a.approvedAt ? ` · ${formatRelativeTime(a.approvedAt)}` : ""}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  </Card>
+                )}
 
             <Card>
               <CardHeader>Changed files & CI checks</CardHeader>

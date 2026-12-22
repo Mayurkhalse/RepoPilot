@@ -22,11 +22,33 @@ export default function SettingsPage() {
     pushToast,
   } = useRepoPilot();
   const [liveSession, setLiveSession] = useState<SessionInfo | null>(null);
+  const [prefs, setPrefs] = useState<{
+    digestIssueEnabled: boolean;
+    digestWebhookEnabled: boolean;
+    incidentWebhookEnabled: boolean;
+    approvalWebhookEnabled: boolean;
+  }>({
+    digestIssueEnabled: false,
+    digestWebhookEnabled: true,
+    incidentWebhookEnabled: true,
+    approvalWebhookEnabled: true,
+  });
+  const [digests, setDigests] = useState<
+    Array<{ session_id?: string; s3_key?: string; event_count?: number; status?: string }>
+  >([]);
+  const [deliveries, setDeliveries] = useState<
+    Array<{ id: number; channel: string; eventKind: string; status: string; attempts: number }>
+  >([]);
+  const [webhookConfigured, setWebhookConfigured] = useState(false);
+  const [activeIncident, setActiveIncident] = useState<{
+    level?: number;
+    trigger?: string;
+  } | null>(null);
   const [loading, setLoading] = useState(!mockMode);
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadLiveSession = useCallback(async () => {
+  const loadLiveSettings = useCallback(async () => {
     if (mockMode) return;
     if (!selectedRepo.repoId) {
       setLiveSession(null);
@@ -37,8 +59,21 @@ export default function SettingsPage() {
     setLoading(true);
     setError(null);
     try {
-      const info = await repoPilotApi.getSession(selectedRepo.repoId);
+      const [info, prefRes, digRes, notifRes, incRes] = await Promise.all([
+        repoPilotApi.getSession(selectedRepo.repoId),
+        repoPilotApi.getNotificationPrefs(selectedRepo.repoId).catch(() => null),
+        repoPilotApi.listDigests(selectedRepo.repoId).catch(() => ({ digests: [] })),
+        repoPilotApi
+          .listNotifications(selectedRepo.repoId)
+          .catch(() => ({ deliveries: [], webhookConfigured: false })),
+        repoPilotApi.listIncidents(selectedRepo.repoId).catch(() => ({ active: null })),
+      ]);
       setLiveSession(info);
+      if (prefRes) setPrefs(prefRes.preferences);
+      setDigests(digRes.digests);
+      setDeliveries(notifRes.deliveries);
+      setWebhookConfigured(notifRes.webhookConfigured);
+      setActiveIncident(incRes.active);
     } catch (err) {
       setLiveSession(null);
       setError(err instanceof Error ? err.message : "Failed to load session settings");
@@ -49,9 +84,9 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (!mockMode) {
-      void loadLiveSession();
+      void loadLiveSettings();
     }
-  }, [mockMode, loadLiveSession]);
+  }, [mockMode, loadLiveSettings]);
 
   const session = mockMode ? (sessions[selectedRepo.repoId] ?? null) : liveSession;
 
@@ -70,11 +105,82 @@ export default function SettingsPage() {
         tone: "success",
         title: res.active ? "Holiday session started" : "Holiday session ended",
       });
-      await loadLiveSession();
+      await loadLiveSettings();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to update session";
       setError(msg);
       pushToast({ tone: "danger", title: "Session update failed", description: msg });
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function handlePrefChange(patch: Partial<typeof prefs>) {
+    const next = { ...prefs, ...patch };
+    if (mockMode) {
+      updateSessionLocal(selectedRepo.repoId, {
+        digestIssueEnabled: next.digestIssueEnabled,
+        digestEmailEnabled: next.digestWebhookEnabled,
+        snsAlertsEnabled: next.incidentWebhookEnabled,
+      });
+      return;
+    }
+    setMutating(true);
+    setError(null);
+    try {
+      const res = await repoPilotApi.updateNotificationPrefs(selectedRepo.repoId, {
+        digest_issue_enabled: next.digestIssueEnabled,
+        digest_webhook_enabled: next.digestWebhookEnabled,
+        incident_webhook_enabled: next.incidentWebhookEnabled,
+        approval_webhook_enabled: next.approvalWebhookEnabled,
+      });
+      setPrefs(res.preferences);
+      pushToast({ tone: "success", title: "Notification preferences saved" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save notification preferences";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Update failed", description: msg });
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function handleIncident(level: number, trigger: string) {
+    if (mockMode) return;
+    setMutating(true);
+    setError(null);
+    try {
+      await repoPilotApi.declareIncident(selectedRepo.repoId, level, trigger);
+      pushToast({
+        tone: level === 0 ? "success" : "warning",
+        title: level === 0 ? "Incident cleared" : `Incident level ${level} declared`,
+      });
+      await loadLiveSettings();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Incident update failed";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Incident update failed", description: msg });
+    } finally {
+      setMutating(false);
+    }
+  }
+
+  async function handleGenerateDigest() {
+    if (!session?.sessionId || mockMode) return;
+    setMutating(true);
+    setError(null);
+    try {
+      const res = await repoPilotApi.generateDigest(selectedRepo.repoId, session.sessionId);
+      pushToast({
+        tone: "success",
+        title: res.digest.idempotentHit ? "Digest already exists" : "Digest generated",
+        description: res.digest.s3Key,
+      });
+      await loadLiveSettings();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Digest generation failed";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Digest failed", description: msg });
     } finally {
       setMutating(false);
     }
@@ -130,7 +236,7 @@ export default function SettingsPage() {
       <div>
         <h1 className="text-lg font-semibold text-fg">Settings</h1>
         <p className="text-xs text-fg-muted">
-          Repository connection, holiday session info, and safe configuration status. Secrets, keys, and tokens are never exposed in the browser.
+          Repository connection, holiday session info, incidents, digests, and notification preferences. Secrets, keys, and tokens are never exposed in the browser.
         </p>
       </div>
 
@@ -210,17 +316,22 @@ export default function SettingsPage() {
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
               <dt className="text-fg-muted">{mockMode ? "Mock toggle" : "Holiday control"}</dt>
-              <dd>
+              <dd className="flex gap-2">
+                {!mockMode && session.sessionId && (
+                  <Button size="sm" disabled={mutating} onClick={() => void handleGenerateDigest()}>
+                    Digest
+                  </Button>
+                )}
                 <Button size="sm" disabled={mutating} onClick={() => void handleToggleSession()}>
                   {mutating
                     ? "Updating…"
                     : session.active
                       ? mockMode
                         ? "Pause (mock)"
-                        : "End holiday session"
+                        : "End session"
                       : mockMode
                         ? "Activate (mock)"
-                        : "Start holiday session"}
+                        : "Start session"}
                 </Button>
               </dd>
             </div>
@@ -228,45 +339,48 @@ export default function SettingsPage() {
         </Card>
 
         <Card>
-          <CardHeader>Notification preferences</CardHeader>
+          <CardHeader>
+            <span>Notification preferences</span>
+            {!mockMode && (
+              <Badge tone={webhookConfigured ? "open" : "attention"}>
+                {webhookConfigured ? "Webhook ready" : "Webhook unset"}
+              </Badge>
+            )}
+          </CardHeader>
           <div className="space-y-3 p-4 text-xs">
-            <label className="flex items-center justify-between">
-              <span className="text-fg">Welcome-back digest issue</span>
+            <label className="flex items-center justify-between text-fg-muted">
+              <span>Welcome-back digest issue (not yet supported)</span>
               <input
                 type="checkbox"
-                checked={session.digestIssueEnabled}
-                disabled={!mockMode}
-                onChange={(e) =>
-                  updateSessionLocal(selectedRepo.repoId, {
-                    digestIssueEnabled: e.target.checked,
-                  })
-                }
+                checked={false}
+                disabled
               />
             </label>
             <label className="flex items-center justify-between">
-              <span className="text-fg">Digest email notification</span>
+              <span className="text-fg">Digest webhook notification</span>
               <input
                 type="checkbox"
-                checked={session.digestEmailEnabled}
-                disabled={!mockMode}
-                onChange={(e) =>
-                  updateSessionLocal(selectedRepo.repoId, {
-                    digestEmailEnabled: e.target.checked,
-                  })
-                }
+                checked={mockMode ? session.digestEmailEnabled : prefs.digestWebhookEnabled}
+                disabled={mutating}
+                onChange={(e) => void handlePrefChange({ digestWebhookEnabled: e.target.checked })}
               />
             </label>
             <label className="flex items-center justify-between">
-              <span className="text-fg">External alarm alerts</span>
+              <span className="text-fg">Incident webhook alerts</span>
               <input
                 type="checkbox"
-                checked={session.snsAlertsEnabled}
-                disabled={!mockMode}
-                onChange={(e) =>
-                  updateSessionLocal(selectedRepo.repoId, {
-                    snsAlertsEnabled: e.target.checked,
-                  })
-                }
+                checked={mockMode ? session.snsAlertsEnabled : prefs.incidentWebhookEnabled}
+                disabled={mutating}
+                onChange={(e) => void handlePrefChange({ incidentWebhookEnabled: e.target.checked })}
+              />
+            </label>
+            <label className="flex items-center justify-between">
+              <span className="text-fg">Approval-required webhook alerts</span>
+              <input
+                type="checkbox"
+                checked={prefs.approvalWebhookEnabled}
+                disabled={mutating || mockMode}
+                onChange={(e) => void handlePrefChange({ approvalWebhookEnabled: e.target.checked })}
               />
             </label>
           </div>
@@ -313,6 +427,76 @@ export default function SettingsPage() {
             </div>
           </dl>
         </Card>
+
+        {!mockMode && (
+          <Card>
+            <CardHeader>
+              <span>Incident control</span>
+              <Badge tone={(activeIncident?.level ?? 0) > 0 ? "danger" : "open"}>
+                Level {activeIncident?.level ?? 0}
+              </Badge>
+            </CardHeader>
+            <div className="space-y-3 p-4 text-xs">
+              <p className="text-fg-muted">
+                {activeIncident?.trigger
+                  ? `Active: ${activeIncident.trigger}`
+                  : "Operating normally."}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  disabled={mutating}
+                  onClick={() => void handleIncident(1, "Manual degraded mode")}
+                >
+                  Level 1 (Degraded)
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={mutating}
+                  onClick={() => void handleIncident(2, "Manual safe mode")}
+                >
+                  Level 2 (Safe mode)
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={mutating || !(activeIncident?.level ?? 0)}
+                  onClick={() => void handleIncident(0, "Resolved from dashboard")}
+                >
+                  Clear (Level 0)
+                </Button>
+              </div>
+            </div>
+          </Card>
+        )}
+
+        {!mockMode && (
+          <Card>
+            <CardHeader>Digests ({digests.length}) & notifications ({deliveries.length})</CardHeader>
+            <div className="space-y-2 p-4 text-xs">
+              {digests.length === 0 ? (
+                <p className="text-fg-muted">No digests generated yet.</p>
+              ) : (
+                <ul className="space-y-1">
+                  {digests.slice(0, 5).map((d, i) => (
+                    <li key={`${d.session_id ?? "d"}-${i}`} className="font-mono text-fg-muted">
+                      {d.session_id} · {d.status ?? "done"} · {d.event_count ?? 0} event(s)
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {deliveries.length > 0 && (
+                <ul className="border-t border-border-muted pt-2 space-y-1">
+                  {deliveries.slice(0, 5).map((n) => (
+                    <li key={n.id} className="text-fg-muted">
+                      {n.eventKind} ({n.channel}) · {n.status} · attempts {n.attempts}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </Card>
+        )}
       </div>
     </div>
   );

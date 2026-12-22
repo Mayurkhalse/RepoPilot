@@ -22,6 +22,15 @@ export default function OverviewPage() {
   const { selectedRepo, quarantineItems, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
   const [liveQuarantineCount, setLiveQuarantineCount] = useState<number>(0);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);
+  const [queueHealth, setQueueHealth] = useState<{
+    available: boolean;
+    pending: number;
+    running: number;
+    done: number;
+    dead: number;
+  } | null>(null);
+  const [workerRunning, setWorkerRunning] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -29,6 +38,8 @@ export default function OverviewPage() {
     if (!selectedRepo.repoId) {
       setActivity([]);
       setLiveQuarantineCount(0);
+      setPendingApprovalsCount(0);
+      setQueueHealth(null);
       setLoading(false);
       setError(null);
       return;
@@ -39,13 +50,26 @@ export default function OverviewPage() {
     Promise.all([
       repoPilotApi.listActivity(selectedRepo.repoId),
       repoPilotApi.listQuarantine(selectedRepo.repoId),
+      mockMode
+        ? Promise.resolve(null)
+        : repoPilotApi.getRepoStatus(selectedRepo.repoId).catch(() => null),
+      mockMode
+        ? Promise.resolve(null)
+        : repoPilotApi.listApprovals(selectedRepo.repoId).catch(() => null),
     ])
-      .then(([rows, qRows]) => {
+      .then(([rows, qRows, st, appRes]) => {
         if (active) {
           setActivity(rows);
           setLiveQuarantineCount(
             qRows.filter((q) => q.status === "pending" || q.status === "hard_blocked").length
           );
+          if (st) {
+            setQueueHealth(st.queue);
+            setWorkerRunning(st.workerRunning);
+          }
+          if (appRes) {
+            setPendingApprovalsCount(appRes.total);
+          }
         }
       })
       .catch((err: unknown) => {
@@ -57,7 +81,7 @@ export default function OverviewPage() {
     return () => {
       active = false;
     };
-  }, [selectedRepo.repoId]);
+  }, [mockMode, selectedRepo.repoId]);
 
   const quarantineCount = mockMode
     ? quarantineItems.filter(
@@ -145,7 +169,9 @@ export default function OverviewPage() {
             <span>Pending approvals</span>
             <Clock className="h-4 w-4 text-attention" />
           </div>
-          <p className="mt-1.5 text-2xl font-semibold text-fg">{selectedRepo.pendingApprovalsCount}</p>
+          <p className="mt-1.5 text-2xl font-semibold text-fg">
+            {mockMode ? selectedRepo.pendingApprovalsCount : pendingApprovalsCount}
+          </p>
         </Link>
 
         <Link href="/quarantine" className="rounded-md border border-border bg-canvas p-3.5 hover:border-fg-muted">
@@ -216,6 +242,25 @@ export default function OverviewPage() {
                 <dt className="text-fg-muted">Installation ID</dt>
                 <dd className="font-mono text-fg">{selectedRepo.installationId}</dd>
               </div>
+              {queueHealth && (
+                <>
+                  <div className="flex items-center justify-between px-4 py-2.5">
+                    <dt className="text-fg-muted">Worker</dt>
+                    <dd>
+                      <Badge tone={workerRunning ? "open" : "attention"}>
+                        {workerRunning ? "Running" : "Stopped"}
+                      </Badge>
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between px-4 py-2.5">
+                    <dt className="text-fg-muted">Queue (p/r/d/dlq)</dt>
+                    <dd className="font-mono text-fg">
+                      {queueHealth.pending}/{queueHealth.running}/{queueHealth.done}/
+                      {queueHealth.dead}
+                    </dd>
+                  </div>
+                </>
+              )}
             </dl>
           </Card>
 
