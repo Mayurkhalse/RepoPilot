@@ -78,11 +78,12 @@ GitHub Event
 
 ---
 
-## 4. Key Operational Gaps Discovered
-1. **Worker ignores saved dashboard policy (`app/worker.py:181`):** `config = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))` is hardcoded instead of loading `POLICY#CURRENT` / session config snapshot.
-2. **Private repo discovery (`app/auth.py:231,299-332`):** `read:user` OAuth scope omits private repos on `GET /user/repos`.
-3. **Render free-tier sleep:** While asleep, the in-process worker does not poll until woken by an HTTP request (e.g., webhook or external cron `/internal/tick`).
-4. **No external notification delivery:** Digests are archived to Neon Object Storage only; no email or GitHub issue posting yet.
+## 4. Key Operational Gaps Status (Post-Milestone)
+1. **Worker per-repo policy (`app/worker.py`):** **FIXED** — dynamically loads active session snapshot → `POLICY#CURRENT` → safe default `Config` per job with zero cross-repo leakage.
+2. **Private repo discovery (`app/auth.py`):** **IMPLEMENTED** — GitHub App user-to-server flow (`/user/installations` + paginated `/user/installations/{id}/repositories`) + Fernet token encryption (`core/token_crypto.py`) + refresh token exchange.
+3. **External scheduler (`.github/workflows/scheduler-tick.yml`):** **IMPLEMENTED** — atomic `/internal/tick` lock + `scheduler_runs` table + 15-min GitHub Actions cron (requires `RENDER_BACKEND_URL` & `INTERNAL_TICK_SECRET` secrets).
+4. **Notification delivery (`core/notifications.py`):** **IMPLEMENTED** — HTTPS webhook delivery abstraction with dedup, retry tracking, and persisted preferences (`notification_preferences`, `notification_deliveries`). Email/push intentionally not claimed until an external provider is configured.
+5. **Render free-tier sleep:** Inherent platform limitation — woken by incoming webhooks or the 15-min external scheduler tick.
 
 ---
 

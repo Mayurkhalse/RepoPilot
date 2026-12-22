@@ -6,6 +6,13 @@
 
 ---
 
+## Completed in Operational Automation Milestone (Local — Pending Deploy)
+- **GitHub App user-to-server auth + encrypted token storage** (`core/token_crypto.py`, `app/auth.py`, `app/api.py`, `0003_operational_automation`)
+- **Dynamic per-repo policy loading in worker** (`app/worker.py` — session snapshot → `POLICY#CURRENT` → default)
+- **DB-level SQL pagination (`L-5`)** (`core/postgres_store.py:query_prefix_page`)
+- **Notification delivery & preferences + scheduler lock/history** (`core/notifications.py`, `app/main.py`, `.github/workflows/scheduler-tick.yml`)
+- **Operational APIs & dashboard controls** (`/approvals`, `/jobs`, `/notifications`, `/notifications/preferences`, `/scheduler/runs`; PR approve/veto buttons; Overview queue health; Activity jobs/DLQ tab; Settings incident/digest/notification panels; Policies metadata)
+
 ## Priority 1 — Close Live Dashboard & Automation Correctness Gaps (No New Paid Infra)
 1. **Commit & deploy current `free-deployment` sprint** (after user review) so migration `0002_dashboard_auth` and `/api/*` are live on Render.
 2. **Load persisted repo policy inside `app/worker.py:181`:** Replace the hardcoded `Config(holiday_mode=HolidayModeConfig(back_on="TBD"))` with active session S3 snapshot → `POLICY#CURRENT` → default `Config`, so dashboard policy updates immediately govern runtime automation.

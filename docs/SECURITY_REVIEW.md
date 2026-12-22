@@ -14,3 +14,7 @@
 6. **Atomic Digest Claim:** Both `app/api.py` and `functions/session_control/handler.py` claim `DIGEST#{session_id}` atomically with `if_not_exists=True` and release the claim on failure for safe retries.
 7. **Live Frontend Integration (No Silent Mock Fallback):** All 7 pages handle unauthenticated/loading/empty/error states safely and never silently fall back to mock data in `NEXT_PUBLIC_DATA_MODE=live`.
 8. **Schema-Validated Policy Updates:** `PUT /api/repos/{repo_id}/policy` requires `admin`/`maintain` role, validates with `core.config.Config`, and returns sanitized `422` field errors.
+9. **Encrypted Token Storage at Rest (`core/token_crypto.py`):** GitHub App user-to-server access/refresh tokens are Fernet-encrypted (`TOKEN_ENCRYPTION_KEY`) before persistence in `dashboard_sessions` and never exposed in API responses or logs.
+10. **Per-Repo Dynamic Worker Policy Isolation (`app/worker.py`):** Each job loads its own repository's validated `Config` (session snapshot → `POLICY#CURRENT` → restrictive default), preventing cross-repo policy leakage.
+11. **Database-Level Pagination (`core/postgres_store.py`):** `query_prefix_page()` enforces SQL `LIMIT`/`OFFSET` and `COUNT(*)` (`L-5` resolved for PostgreSQL list endpoints).
+12. **Idempotent Scheduler Lock & Notification Guardrails:** `/internal/tick` acquires an atomic 60s lock (`SYSTEM#TICK / LOCK#ACTIVE`) and logs to `scheduler_runs`; `NotificationService` enforces HTTPS-only webhooks with atomic dedup and sanitized error types.

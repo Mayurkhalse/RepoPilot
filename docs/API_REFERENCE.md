@@ -30,4 +30,10 @@ All `/api/*` routes (except `/api/auth/login` and `/api/auth/callback`) require 
 | `GET` | `/api/repos/{repo_id}/digests` | Repo Read | Paginated list of welcome-back digests (`limit`, `offset`, `total`) |
 | `POST` | `/api/repos/{repo_id}/digests/{session_id}` | Repo Admin/Maintain + CSRF | Generate digest with atomic `if_not_exists` claim |
 | `GET` | `/api/repos/{repo_id}/incidents` | Repo Read | Current active incident & paginated history (`limit`, `offset`, `total`) |
-| `POST` | `/api/repos/{repo_id}/incidents` | Repo Write (escalate) / Admin (clear/lower) + CSRF | Set/clear incident level (`0–3`) with actor & reason |
+| `POST` | `/api/repos/{repo_id}/incidents` | Repo Write (escalate) / Admin (clear/lower) + CSRF | Set/clear incident level (`0–3`) with actor, reason & optional webhook alert |
+| `GET` | `/api/repos/{repo_id}/approvals` | Repo Read | Paginated open PR approval requests with SHA, CI, verdict, approvals, veto state |
+| `GET` | `/api/repos/{repo_id}/jobs` | Repo Read | Paginated repo-scoped durable PG job/DLQ history & queue stats |
+| `GET` | `/api/repos/{repo_id}/notifications` | Repo Read | Paginated notification delivery history & `webhookConfigured` status |
+| `GET` | `/api/repos/{repo_id}/notifications/preferences` | Repo Read | Read persisted notification preferences for repository |
+| `PUT` | `/api/repos/{repo_id}/notifications/preferences` | Repo Admin/Maintain + CSRF | Update persisted notification preferences |
+| `GET` | `/api/repos/{repo_id}/scheduler/runs` | Repo Admin/Maintain | Recent `/internal/tick` execution history |

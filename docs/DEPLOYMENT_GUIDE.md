@@ -10,12 +10,22 @@
   - `COOKIE_SECURE=true`
   - `COOKIE_SAMESITE=none` (required when Vercel and Render are on different eTLD+1 domains; use `lax` only when sharing the same site/proxy)
   - `AUTH_PERMISSION_CACHE_TTL_SECONDS=300` (optional)
+- **New for Operational Automation & GitHub App User Auth (optional until enabled):**
+  - `GITHUB_APP_USER_AUTH_ENABLED=true` (enables `/user/installations` discovery incl. private repos; omits OAuth `scope`; requires `TOKEN_ENCRYPTION_KEY`)
+  - `TOKEN_ENCRYPTION_KEY` (MultiFernet comma-separated keys `<current_key>,<previous_key>` for zero-downtime key rotation; newly encrypted tokens always use the first key, older keys decrypt existing sessions until rotated)
+  - `NOTIFICATION_WEBHOOK_URL` (optional HTTPS Slack/Discord/generic webhook URL for digest, approval, incident, and worker DLQ alerts; failed deliveries are persisted with `status="failed"` and retried on re-invocation with the same `dedup_key` — no in-memory retry loop; `digest_issue_enabled` GitHub issue posting is not yet implemented)
+- **External Scheduler (`.github/workflows/scheduler-tick.yml`):**
+  - Runs every 15 minutes against `POST /internal/tick` (atomic lock + `scheduler_runs` history).
+  - Requires GitHub repository secrets: `RENDER_BACKEND_URL` and `INTERNAL_TICK_SECRET`.
 - **Frontend (`frontend/` on Vercel):**
   - `NEXT_PUBLIC_DATA_MODE=live`
   - `NEXT_PUBLIC_API_URL=https://repopilot-mff0.onrender.com`
 
 ## Database Migration
-`db/schema.sql` is idempotent and runs automatically on FastAPI lifespan startup, applying `0002_dashboard_auth` (`oauth_states`, `dashboard_sessions`) alongside `0001_initial_free_deployment`.
+`db/schema.sql` is idempotent and runs automatically on FastAPI lifespan startup, applying:
+- `0001_initial_free_deployment` (`kv_items`, `counters`, `jobs`)
+- `0002_dashboard_auth` (`oauth_states`, `dashboard_sessions`)
+- `0003_operational_automation` (encrypted token columns on `dashboard_sessions`, `notification_preferences`, `notification_deliveries`, `scheduler_runs`, `idx_jobs_group_status_created`)
 
 ## Deployment Order (Manual Approval Required)
 1. Push `free-deployment` to `origin` after review.

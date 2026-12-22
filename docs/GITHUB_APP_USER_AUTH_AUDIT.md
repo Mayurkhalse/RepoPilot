@@ -3,7 +3,7 @@
 **Branch:** `free-deployment` (base `2cdd4f2`)  
 **Date:** 2026-12-22  
 **Mode:** Strictly read-only audit — no code, GitHub App, Render, or Neon changes made.  
-**Verdict:** **CONDITIONAL PASS** (safe & working for identity, public repositories, and live mutation revalidation via App installation tokens; **NOT yet implemented** for GitHub App user-to-server tokens or private repository discovery).
+**Verdict:** **IMPLEMENTED LOCALLY — READY FOR LIVE GITHUB APP CONFIG** (GitHub App user-to-server authorization, private repo discovery via `/user/installations`, Fernet token encryption at rest, and refresh-token exchange are now implemented and tested; requires enabling `GITHUB_APP_USER_AUTH_ENABLED=true`, `TOKEN_ENCRYPTION_KEY`, and setting the App's User authorization callback URL in GitHub).
 
 ---
 
