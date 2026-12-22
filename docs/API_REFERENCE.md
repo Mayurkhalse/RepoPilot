@@ -36,4 +36,14 @@ All `/api/*` routes (except `/api/auth/login` and `/api/auth/callback`) require 
 | `GET` | `/api/repos/{repo_id}/notifications` | Repo Read | Paginated notification delivery history & `webhookConfigured` status |
 | `GET` | `/api/repos/{repo_id}/notifications/preferences` | Repo Read | Read persisted notification preferences for repository |
 | `PUT` | `/api/repos/{repo_id}/notifications/preferences` | Repo Admin/Maintain + CSRF | Update persisted notification preferences |
-| `GET` | `/api/repos/{repo_id}/scheduler/runs` | Repo Admin/Maintain | Recent `/internal/tick` execution history |
+| `GET` | `/api/repos/{repo_id}/scheduler/runs` | Repo Admin/Maintain | Recent `/internal/tick` execution history (`scope: "system"`) |
+| `POST` | `/api/repos/{repo_id}/intelligence/scan` | Repo Write + CSRF | Run AST/import graph, architecture, docs & health scan |
+| `GET` | `/api/repos/{repo_id}/intelligence/architecture` | Repo Read | Knowledge graph nodes/edges, cycles, coupling hotspots |
+| `GET` | `/api/repos/{repo_id}/intelligence/docs` | Repo Read | Undocumented public symbols & source-grounded suggestions |
+| `GET` | `/api/repos/{repo_id}/intelligence/health` | Repo Read | Formula-backed health metrics & snapshot history |
+| `GET` | `/api/repos/{repo_id}/intelligence/contributors` | Repo Read | Neutral, non-ranking collaboration context |
+| `GET` | `/api/repos/{repo_id}/intelligence/languages` | Repo Read | Detected languages, verification adapters & forge status |
+| `GET`/`POST` | `/api/repos/{repo_id}/intelligence/sandbox-runs` | Read / Admin + CSRF | Isolated allowlisted sandbox verification runs & history |
+| `GET`/`POST` | `/api/repos/{repo_id}/intelligence/generated-tests` | Read / Write + CSRF | Syntax-validated, non-destructive test proposals |
+| `GET`/`POST` | `/api/repos/{repo_id}/intelligence/post-merge` | Read / Write + CSRF | Post-merge correlation & approval-gated revert proposals (`/evaluate`) |
+| `GET`/`POST` | `/api/repos/{repo_id}/intelligence/feedback` | Read / Write + CSRF | Advisory-only maintainer feedback signals & aggregation |
