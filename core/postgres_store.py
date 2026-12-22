@@ -213,6 +213,100 @@ class PostgresStore:
         except Exception as exc:
             raise ExternalServiceError(f"PostgreSQL query_prefix failed: {exc}") from exc
 
+    def query_prefix_page(
+        self,
+        pk: str,
+        sk_prefix: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        consistent_read: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Database-level paginated prefix query returning `(rows, total_count)`."""
+        _ = consistent_read
+        bounded_limit = max(1, min(200, int(limit)))
+        bounded_offset = max(0, int(offset))
+        try:
+            with self._pool.connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM kv_items
+                    WHERE pk = %s
+                      AND left(sk, char_length(%s)) = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    """,
+                    (pk, sk_prefix, sk_prefix),
+                )
+                total = int((cur.fetchone() or (0,))[0])
+                cur.execute(
+                    """
+                    SELECT data FROM kv_items
+                    WHERE pk = %s
+                      AND left(sk, char_length(%s)) = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                    ORDER BY sk COLLATE "C"
+                    LIMIT %s OFFSET %s
+                    """,
+                    (pk, sk_prefix, sk_prefix, bounded_limit, bounded_offset),
+                )
+                rows = cur.fetchall()
+                results: list[dict[str, Any]] = []
+                for row in rows:
+                    raw = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+                    results.append(dict(decode_json_value(raw)))
+                return results, total
+        except ExternalServiceError:
+            raise
+        except Exception as exc:
+            raise ExternalServiceError(f"PostgreSQL query_prefix_page failed: {exc}") from exc
+
+    def query_open_prs_page(
+        self,
+        pk: str,
+        sk_prefix: str = "ITEM#pr#",
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """SQL-level paginated query returning only open (non-closed, non-merged) PR items."""
+        bounded_limit = max(1, min(200, int(limit)))
+        bounded_offset = max(0, int(offset))
+        try:
+            with self._pool.connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM kv_items
+                    WHERE pk = %s
+                      AND left(sk, char_length(%s)) = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                      AND UPPER(COALESCE(data->>'state', 'OPEN')) NOT IN ('CLOSED', 'MERGED')
+                    """,
+                    (pk, sk_prefix, sk_prefix),
+                )
+                total = int((cur.fetchone() or (0,))[0])
+                cur.execute(
+                    """
+                    SELECT data FROM kv_items
+                    WHERE pk = %s
+                      AND left(sk, char_length(%s)) = %s
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                      AND UPPER(COALESCE(data->>'state', 'OPEN')) NOT IN ('CLOSED', 'MERGED')
+                    ORDER BY sk COLLATE "C"
+                    LIMIT %s OFFSET %s
+                    """,
+                    (pk, sk_prefix, sk_prefix, bounded_limit, bounded_offset),
+                )
+                rows = cur.fetchall()
+                results: list[dict[str, Any]] = []
+                for row in rows:
+                    raw = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+                    results.append(dict(decode_json_value(raw)))
+                return results, total
+        except ExternalServiceError:
+            raise
+        except Exception as exc:
+            raise ExternalServiceError(f"PostgreSQL query_open_prs_page failed: {exc}") from exc
+
     def increment_counter(self, pk: str, sk: str, ttl_seconds: int) -> int:
         bounded_ttl = max(1, int(ttl_seconds))
         try:

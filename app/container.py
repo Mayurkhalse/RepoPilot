@@ -17,8 +17,15 @@ from app.worker import DurableJobWorker, build_default_processor
 from core.errors import ExternalServiceError
 from core.gemini_client import GeminiLLMClient
 from core.job_queue import PostgresJobQueue
+from core.notifications import (
+    InMemoryNotificationStore,
+    NotificationService,
+    NotificationStore,
+    PostgresNotificationStore,
+)
 from core.postgres_store import PostgresStore, apply_schema, create_connection_pool
 from core.s3 import BotoS3Store
+from core.token_crypto import TokenCipher
 
 
 def build_object_store(settings: AppSettings) -> BotoS3Store | None:
@@ -80,6 +87,9 @@ class BackendContainer:
     token_provider: InstallationTokenProvider | None = None
     worker: DurableJobWorker | None = None
     auth_store: AuthStore | None = None
+    notification_store: NotificationStore | None = None
+    notification_service: NotificationService | None = None
+    token_cipher: TokenCipher | None = None
 
     def close(self) -> None:
         if self.worker is not None:
@@ -144,6 +154,20 @@ def build_container(
             private_key_pem=settings.github_app_private_key,
         )
 
+    active_notif_store: NotificationStore = (
+        PostgresNotificationStore(active_pool)
+        if active_pool is not None
+        else InMemoryNotificationStore()
+    )
+    active_notif_service = NotificationService(
+        active_notif_store, webhook_url=settings.notification_webhook_url
+    )
+    active_cipher: TokenCipher | None = (
+        TokenCipher(settings.token_encryption_key)
+        if settings.token_encryption_key.strip()
+        else None
+    )
+
     active_worker = worker
     if (
         active_worker is None
@@ -166,6 +190,7 @@ def build_container(
             processor,
             poll_seconds=settings.worker_poll_seconds,
             lease_seconds=settings.worker_lease_seconds,
+            notification_service=active_notif_service,
         )
 
     active_auth = auth_store
@@ -186,4 +211,7 @@ def build_container(
         token_provider=active_tokens,
         worker=active_worker,
         auth_store=active_auth,
+        notification_store=active_notif_store,
+        notification_service=active_notif_service,
+        token_cipher=active_cipher,
     )

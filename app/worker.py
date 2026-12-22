@@ -28,6 +28,7 @@ class DurableJobWorker:
         poll_seconds: float = 2.0,
         lease_seconds: int = 120,
         worker_id: str | None = None,
+        notification_service: Any | None = None,
     ) -> None:
         self._queue = queue
         self._processor = processor
@@ -38,6 +39,7 @@ class DurableJobWorker:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_error: str | None = None
+        self._notification_service = notification_service
 
     @property
     def is_running(self) -> bool:
@@ -92,6 +94,25 @@ class DurableJobWorker:
                 result_status=status,
                 error=type(exc).__name__,
             )
+            if status == "dead" and self._notification_service is not None:
+                try:
+                    repo_id = job.group_key.split("#", 1)[0] if "#" in job.group_key else "global"
+                    self._notification_service.notify(
+                        repo_id=repo_id,
+                        event_kind="worker_job_dlq",
+                        dedup_key=f"dlq#{job.id}",
+                        title="Worker job moved to DLQ",
+                        summary=f"Job #{job.id} ({job.group_key}) failed: {type(exc).__name__}",
+                        target=f"job#{job.id}",
+                    )
+                except Exception as notif_exc:  # noqa: BLE001 - never block worker loop
+                    log_event(
+                        _logger,
+                        30,
+                        "DLQ notification delivery failed",
+                        job_id=job.id,
+                        error=type(notif_exc).__name__,
+                    )
             return True
 
         acked = self._queue.ack(job_id=job.id, worker_id=self._worker_id)
@@ -177,9 +198,58 @@ def build_default_processor(
         )
         return GitHubRESTClient(token)
 
+    def _extract_repo_id(envelope: dict[str, Any]) -> str:
+        payload = envelope.get("payload")
+        if isinstance(payload, dict):
+            repo_obj = payload.get("repository")
+            if isinstance(repo_obj, dict) and repo_obj.get("id"):
+                return str(repo_obj["id"])
+        return str(envelope.get("repo_id") or "")
+
+    def _load_repo_config(repo_id: str) -> Config:
+        """Resolve repository-specific validated Config (never leaks across repos)."""
+        from core.ddb import active_session_key, session_key
+
+        default_cfg = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
+        if not repo_id:
+            return default_cfg
+        try:
+            active = store.get_item(*active_session_key(repo_id), consistent_read=True)
+            if active and active.get("session_id"):
+                sess = store.get_item(
+                    *session_key(repo_id, str(active["session_id"])), consistent_read=True
+                )
+                key = str((sess or {}).get("config_s3_key") or "")
+                if key and object_store is not None:
+                    raw = object_store.get_text(key)
+                    if raw:
+                        return Config.model_validate_json(raw)
+        except Exception as exc:  # noqa: BLE001 - fall back to POLICY#CURRENT / default safely
+            log_event(
+                _logger,
+                30,
+                "Failed to load session config snapshot; falling back",
+                repo_id=repo_id,
+                error=type(exc).__name__,
+            )
+        try:
+            saved = store.get_item(f"REPO#{repo_id}", "POLICY#CURRENT", consistent_read=True)
+            if saved and isinstance(saved.get("config"), dict):
+                return Config.model_validate(saved["config"])
+        except Exception as exc:  # noqa: BLE001 - fail safely to restrictive default Config
+            log_event(
+                _logger,
+                30,
+                "Invalid persisted repository policy; falling back to default",
+                repo_id=repo_id,
+                error=type(exc).__name__,
+            )
+        return default_cfg
+
     def _process(job: JobRecord) -> None:
-        config = Config(holiday_mode=HolidayModeConfig(back_on="TBD"))
         envelope = dict(job.payload)
+        repo_id_for_cfg = _extract_repo_id(envelope)
+        config = _load_repo_config(repo_id_for_cfg)
         out_guards: list[OutputGuard] = [
             CommentFilterGuard(
                 link_allowlist=config.guardrails.output.link_allowlist,

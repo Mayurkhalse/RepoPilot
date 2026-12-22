@@ -72,6 +72,9 @@ def create_app(
         app.state.llm_client = container.llm_client
         app.state.worker = container.worker
         app.state.auth_store = container.auth_store
+        app.state.notification_store = container.notification_store
+        app.state.notification_service = container.notification_service
+        app.state.token_cipher = container.token_cipher
         app.state.oauth_exchange_fn = oauth_exchange_fn
         if perm_checker is not None:
             app.state.perm_checker = perm_checker
@@ -241,22 +244,78 @@ def create_app(
 
         active_queue = getattr(request.app.state, "job_queue", None)
         active_store = getattr(request.app.state, "store", None)
+        active_auth = getattr(request.app.state, "auth_store", None)
+        active_pool = getattr(request.app.state, "pool", None)
+
+        # Atomic ownership-conditioned lock to prevent overlapping scheduler ticks (60s TTL).
+        import time as _time
+
+        from core.errors import ExternalServiceError
+        from core.ids import new_ulid
+
+        tick_lock_pk, tick_lock_sk = "SYSTEM#TICK", "LOCK#ACTIVE"
+        tick_id = new_ulid()
+        lock_acquired = False
+        if active_store is not None:
+            now_ts = int(_time.time())
+            existing_lock = active_store.get_item(tick_lock_pk, tick_lock_sk, consistent_read=True)
+            if existing_lock and int(existing_lock.get("ttl") or 0) > now_ts:
+                return JSONResponse(
+                    status_code=200,
+                    content={"ok": True, "skipped": "already_running"},
+                )
+            if existing_lock:
+                stale_owner = str(existing_lock.get("job_id") or "")
+                try:
+                    if stale_owner:
+                        active_store.delete_item(
+                            tick_lock_pk, tick_lock_sk, expected_job_id=stale_owner
+                        )
+                    else:
+                        active_store.delete_item(tick_lock_pk, tick_lock_sk)
+                except ExternalServiceError:
+                    return JSONResponse(
+                        status_code=200,
+                        content={"ok": True, "skipped": "already_running"},
+                    )
+            if not active_store.put_item(
+                {"PK": tick_lock_pk, "SK": tick_lock_sk, "job_id": tick_id, "ttl": now_ts + 60},
+                if_not_exists=True,
+            ):
+                return JSONResponse(
+                    status_code=200,
+                    content={"ok": True, "skipped": "already_running"},
+                )
+            lock_acquired = True
+
+        run_id: int | None = None
+        if active_pool is not None:
+            try:
+                with active_pool.connection() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO scheduler_runs (task_name, status) "
+                        "VALUES ('internal_tick', 'running') RETURNING id"
+                    )
+                    row = cur.fetchone()
+                    conn.commit()
+                    run_id = int(row[0]) if row else None
+            except Exception:  # noqa: BLE001 - history tracking must not block maintenance
+                run_id = None
+
         requeued = 0
         dead = 0
         kv_purged = 0
         ctr_purged = 0
-        if active_queue is not None and hasattr(active_queue, "reclaim_expired_leases"):
-            requeued, dead = active_queue.reclaim_expired_leases()
-        if active_store is not None and hasattr(active_store, "purge_expired"):
-            kv_purged, ctr_purged = active_store.purge_expired()
-        active_auth = getattr(request.app.state, "auth_store", None)
         oauth_states_purged = 0
         sessions_purged = 0
-        if active_auth is not None and hasattr(active_auth, "purge_expired"):
-            oauth_states_purged, sessions_purged = active_auth.purge_expired()
-        return JSONResponse(
-            status_code=200,
-            content={
+        try:
+            if active_queue is not None and hasattr(active_queue, "reclaim_expired_leases"):
+                requeued, dead = active_queue.reclaim_expired_leases()
+            if active_store is not None and hasattr(active_store, "purge_expired"):
+                kv_purged, ctr_purged = active_store.purge_expired()
+            if active_auth is not None and hasattr(active_auth, "purge_expired"):
+                oauth_states_purged, sessions_purged = active_auth.purge_expired()
+            summary = {
                 "ok": True,
                 "leases_requeued": requeued,
                 "leases_dead": dead,
@@ -264,8 +323,49 @@ def create_app(
                 "counters_purged": ctr_purged,
                 "oauth_states_purged": oauth_states_purged,
                 "sessions_purged": sessions_purged,
-            },
-        )
+            }
+            if active_pool is not None and run_id is not None:
+                try:
+                    with active_pool.connection() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE scheduler_runs SET status='ok', finished_at=NOW(), "
+                            "summary=%s::jsonb WHERE id=%s",
+                            (json.dumps(summary), run_id),
+                        )
+                        conn.commit()
+                except Exception as rec_exc:  # noqa: BLE001
+                    log_event(
+                        _logger,
+                        30,
+                        "Failed updating scheduler_runs record",
+                        error=type(rec_exc).__name__,
+                    )
+            return JSONResponse(status_code=200, content=summary)
+        except Exception as exc:  # noqa: BLE001
+            if active_pool is not None and run_id is not None:
+                try:
+                    with active_pool.connection() as conn, conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE scheduler_runs SET status='failed', finished_at=NOW(), "
+                            "error=%s WHERE id=%s",
+                            (type(exc).__name__, run_id),
+                        )
+                        conn.commit()
+                except Exception as rec_exc:  # noqa: BLE001
+                    log_event(
+                        _logger,
+                        30,
+                        "Failed updating scheduler_runs record",
+                        error=type(rec_exc).__name__,
+                    )
+            return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__})
+        finally:
+            if active_store is not None and lock_acquired:
+                try:
+                    active_store.delete_item(tick_lock_pk, tick_lock_sk, expected_job_id=tick_id)
+                except ExternalServiceError:
+                    # Lock already expired and was replaced by another invocation.
+                    pass
 
     return app
 

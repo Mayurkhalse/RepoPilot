@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import secrets
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -20,11 +21,82 @@ _ADMIN_PERMS = frozenset({"admin", "maintain"})
 _WRITE_PERMS = frozenset({"admin", "maintain", "write"})
 _READ_PERMS = frozenset({"admin", "maintain", "write", "triage", "read"})
 _MAX_REPO_PAGES = 10
+_TOKEN_REFRESH_BUFFER_SECONDS = 300
+_REFRESH_LOCKS_GUARD = threading.Lock()
+_REFRESH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_session_refresh_lock(session_id: str) -> threading.Lock:
+    with _REFRESH_LOCKS_GUARD:
+        lock = _REFRESH_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _REFRESH_LOCKS[session_id] = lock
+        return lock
+
+
+def ensure_fresh_github_user_token(request: Request, session: DashboardSession) -> DashboardSession:
+    """Refresh expiring GitHub App user token under a per-session lock; invalidate on failure."""
+    settings = getattr(request.app.state, "settings", None)
+    if settings is None or not getattr(settings, "github_app_user_auth_enabled", False):
+        return session
+    if not session.github_access_token_enc or session.token_expires_at is None:
+        return session
+    now = datetime.now(tz=UTC)
+    if session.token_expires_at > now + timedelta(seconds=_TOKEN_REFRESH_BUFFER_SECONDS):
+        return session
+
+    lock = _get_session_refresh_lock(session.session_id)
+    with lock:
+        auth_store = get_auth_store(request)
+        latest = auth_store.get_session(session.session_id)
+        if latest is None:
+            raise HTTPException(status_code=401, detail="session_invalid_or_expired")
+        # Another concurrent request may already have refreshed the token.
+        if latest.token_expires_at is not None and latest.token_expires_at > datetime.now(
+            tz=UTC
+        ) + timedelta(seconds=_TOKEN_REFRESH_BUFFER_SECONDS):
+            return latest
+
+        token_cipher = getattr(request.app.state, "token_cipher", None)
+        if token_cipher is None or not latest.github_refresh_token_enc:
+            auth_store.delete_session(latest.session_id)
+            raise HTTPException(status_code=401, detail="session_token_expired")
+        if (
+            latest.refresh_token_expires_at is not None
+            and latest.refresh_token_expires_at <= datetime.now(tz=UTC)
+        ):
+            auth_store.delete_session(latest.session_id)
+            raise HTTPException(status_code=401, detail="session_refresh_token_expired")
+
+        try:
+            refresh_token = token_cipher.decrypt(latest.github_refresh_token_enc)
+            refresh_fn = (
+                getattr(request.app.state, "token_refresh_fn", None) or refresh_github_user_token
+            )
+            bundle = refresh_fn(
+                client_id=settings.github_oauth_client_id,
+                client_secret=settings.github_oauth_client_secret,
+                refresh_token=refresh_token,
+            )
+            latest.github_access_token_enc = token_cipher.encrypt(str(bundle["access_token"]))
+            if bundle.get("refresh_token"):
+                latest.github_refresh_token_enc = token_cipher.encrypt(str(bundle["refresh_token"]))
+            latest.token_expires_at = bundle.get("token_expires_at")
+            latest.refresh_token_expires_at = bundle.get("refresh_token_expires_at")
+            auth_store.save_session(latest)
+            return latest
+        except HTTPException:
+            auth_store.delete_session(latest.session_id)
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed and invalidate broken session
+            auth_store.delete_session(latest.session_id)
+            raise HTTPException(status_code=401, detail="session_token_refresh_failed") from exc
 
 
 @dataclass
 class DashboardSession:
-    """Server-side authenticated dashboard session (never exposes GitHub OAuth token)."""
+    """Server-side authenticated dashboard session (never exposes GitHub tokens)."""
 
     session_id: str
     github_user_id: int
@@ -33,6 +105,10 @@ class DashboardSession:
     csrf_token: str
     repo_permissions: dict[str, str] = field(default_factory=dict)
     expires_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC) + timedelta(hours=24))
+    github_access_token_enc: str = ""
+    github_refresh_token_enc: str = ""
+    token_expires_at: datetime | None = None
+    refresh_token_expires_at: datetime | None = None
 
     def is_expired(self) -> bool:
         return datetime.now(tz=UTC) >= self.expires_at
@@ -161,14 +237,20 @@ class PostgresAuthStore:
                 """
                 INSERT INTO dashboard_sessions (
                     session_id, github_user_id, github_login, avatar_url,
-                    csrf_token, repo_permissions, expires_at
+                    csrf_token, repo_permissions, expires_at,
+                    github_access_token_enc, github_refresh_token_enc,
+                    token_expires_at, refresh_token_expires_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
                 ON CONFLICT (session_id) DO UPDATE
                   SET github_login = EXCLUDED.github_login,
                       avatar_url = EXCLUDED.avatar_url,
                       repo_permissions = EXCLUDED.repo_permissions,
-                      expires_at = EXCLUDED.expires_at
+                      expires_at = EXCLUDED.expires_at,
+                      github_access_token_enc = EXCLUDED.github_access_token_enc,
+                      github_refresh_token_enc = EXCLUDED.github_refresh_token_enc,
+                      token_expires_at = EXCLUDED.token_expires_at,
+                      refresh_token_expires_at = EXCLUDED.refresh_token_expires_at
                 """,
                 (
                     session.session_id,
@@ -178,6 +260,10 @@ class PostgresAuthStore:
                     session.csrf_token,
                     json.dumps(session.repo_permissions),
                     session.expires_at,
+                    session.github_access_token_enc,
+                    session.github_refresh_token_enc,
+                    session.token_expires_at,
+                    session.refresh_token_expires_at,
                 ),
             )
             conn.commit()
@@ -187,7 +273,9 @@ class PostgresAuthStore:
             cur.execute(
                 """
                 SELECT session_id, github_user_id, github_login, avatar_url,
-                       csrf_token, repo_permissions, expires_at
+                       csrf_token, repo_permissions, expires_at,
+                       github_access_token_enc, github_refresh_token_enc,
+                       token_expires_at, refresh_token_expires_at
                 FROM dashboard_sessions
                 WHERE session_id = %s AND expires_at > NOW()
                 """,
@@ -206,6 +294,10 @@ class PostgresAuthStore:
             csrf_token=str(row[4]),
             repo_permissions=perms,
             expires_at=row[6],
+            github_access_token_enc=str(row[7] or ""),
+            github_refresh_token_enc=str(row[8] or ""),
+            token_expires_at=row[9],
+            refresh_token_expires_at=row[10],
         )
 
     def delete_session(self, session_id: str) -> None:
@@ -229,13 +321,15 @@ def build_github_authorize_url(
     redirect_uri: str,
     state: str,
     scope: str = "read:user",
+    include_scope: bool = True,
 ) -> str:
-    params = {
+    params: dict[str, str] = {
         "client_id": client_id,
         "redirect_uri": redirect_uri,
-        "scope": scope,
         "state": state,
     }
+    if include_scope and scope:
+        params["scope"] = scope
     return f"https://github.com/login/oauth/authorize?{urlencode(params)}"
 
 
@@ -256,6 +350,157 @@ def _next_github_link(link_header: str | None) -> str | None:
             if candidate.startswith("https://api.github.com/"):
                 return candidate
     return None
+
+
+def _extract_repo_perm(repo: dict[str, Any]) -> str | None:
+    perms = repo.get("permissions") or {}
+    if perms.get("admin"):
+        return "admin"
+    if perms.get("maintain"):
+        return "maintain"
+    if perms.get("push"):
+        return "write"
+    if perms.get("triage"):
+        return "triage"
+    if perms.get("pull"):
+        return "read"
+    return None
+
+
+def _parse_token_bundle(tok_data: dict[str, Any]) -> dict[str, Any]:
+    now = datetime.now(tz=UTC)
+    exp_raw = tok_data.get("expires_in")
+    ref_exp_raw = tok_data.get("refresh_token_expires_in")
+    token_exp = now + timedelta(seconds=int(exp_raw)) if exp_raw else None
+    ref_exp = now + timedelta(seconds=int(ref_exp_raw)) if ref_exp_raw else None
+    return {
+        "access_token": str(tok_data.get("access_token") or "").strip(),
+        "refresh_token": str(tok_data.get("refresh_token") or "").strip(),
+        "token_expires_at": token_exp,
+        "refresh_token_expires_at": ref_exp,
+    }
+
+
+def discover_app_installation_repos(
+    client: httpx.Client,
+    gh_headers: dict[str, str],
+) -> dict[str, str]:
+    """Discover public AND private repos accessible to the user via GitHub App installations."""
+    repo_perms: dict[str, str] = {}
+    inst_url: str | None = "https://api.github.com/user/installations?per_page=100"
+    seen_inst_urls: set[str] = set()
+    inst_pages = 0
+    installation_ids: list[int] = []
+    while inst_url and inst_url not in seen_inst_urls and inst_pages < _MAX_REPO_PAGES:
+        seen_inst_urls.add(inst_url)
+        inst_pages += 1
+        r_inst = client.get(inst_url, headers=gh_headers)
+        if r_inst.status_code != 200:
+            raise HTTPException(status_code=502, detail="github_installations_lookup_failed")
+        body = r_inst.json()
+        installations = body.get("installations") if isinstance(body, dict) else None
+        if not isinstance(installations, list):
+            raise HTTPException(status_code=502, detail="github_installations_malformed")
+        for inst in installations:
+            if isinstance(inst, dict) and inst.get("id"):
+                installation_ids.append(int(inst["id"]))
+        inst_url = _next_github_link(r_inst.headers.get("Link"))
+
+    for inst_id in installation_ids:
+        repo_url: str | None = (
+            f"https://api.github.com/user/installations/{inst_id}/repositories?per_page=100"
+        )
+        seen_repo_urls: set[str] = set()
+        repo_pages = 0
+        while repo_url and repo_url not in seen_repo_urls and repo_pages < _MAX_REPO_PAGES:
+            seen_repo_urls.add(repo_url)
+            repo_pages += 1
+            r_repos = client.get(repo_url, headers=gh_headers)
+            if r_repos.status_code in {403, 404}:
+                # Installation may have been removed or user access revoked concurrently.
+                break
+            if r_repos.status_code != 200:
+                raise HTTPException(status_code=502, detail="github_repos_lookup_failed")
+            body = r_repos.json()
+            repos = body.get("repositories") if isinstance(body, dict) else None
+            if not isinstance(repos, list):
+                raise HTTPException(status_code=502, detail="github_repos_malformed")
+            for repo in repos:
+                if not isinstance(repo, dict) or not repo.get("id"):
+                    continue
+                level = _extract_repo_perm(repo)
+                if level:
+                    repo_perms[str(repo["id"])] = level
+            repo_url = _next_github_link(r_repos.headers.get("Link"))
+    return repo_perms
+
+
+def exchange_github_app_user_code(
+    *,
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Exchange GitHub App user-auth code for profile, installation repos, and tokens."""
+    with httpx.Client(timeout=15.0, transport=transport) as client:
+        r_tok = client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            json={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": code,
+                "redirect_uri": redirect_uri,
+            },
+        )
+        if r_tok.status_code >= 400:
+            raise HTTPException(status_code=502, detail="github_oauth_exchange_failed")
+        bundle = _parse_token_bundle(r_tok.json())
+        access_token = bundle["access_token"]
+        if not access_token:
+            raise HTTPException(status_code=401, detail="github_oauth_no_token")
+        gh_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        r_user = client.get("https://api.github.com/user", headers=gh_headers)
+        if r_user.status_code != 200:
+            raise HTTPException(status_code=401, detail="github_user_lookup_failed")
+        user_info = r_user.json()
+        repo_perms = discover_app_installation_repos(client, gh_headers)
+    return user_info, repo_perms, bundle
+
+
+def refresh_github_user_token(
+    *,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Refresh an expiring GitHub App user-to-server token; fail closed on revocation/expiry."""
+    if not refresh_token:
+        raise HTTPException(status_code=401, detail="github_refresh_token_missing")
+    with httpx.Client(timeout=15.0, transport=transport) as client:
+        r_tok = client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            json={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+        )
+        if r_tok.status_code >= 400:
+            raise HTTPException(status_code=401, detail="github_token_refresh_failed")
+        bundle = _parse_token_bundle(r_tok.json())
+        if not bundle["access_token"]:
+            raise HTTPException(status_code=401, detail="github_token_refresh_revoked")
+        return bundle
 
 
 def exchange_github_oauth_code(
@@ -340,6 +585,10 @@ def new_session(
     avatar_url: str,
     repo_permissions: dict[str, str],
     ttl_seconds: int,
+    github_access_token_enc: str = "",
+    github_refresh_token_enc: str = "",
+    token_expires_at: datetime | None = None,
+    refresh_token_expires_at: datetime | None = None,
 ) -> DashboardSession:
     return DashboardSession(
         session_id=secrets.token_urlsafe(32),
@@ -349,6 +598,10 @@ def new_session(
         csrf_token=secrets.token_urlsafe(24),
         repo_permissions=dict(repo_permissions),
         expires_at=datetime.now(tz=UTC) + timedelta(seconds=max(300, ttl_seconds)),
+        github_access_token_enc=github_access_token_enc,
+        github_refresh_token_enc=github_refresh_token_enc,
+        token_expires_at=token_expires_at,
+        refresh_token_expires_at=refresh_token_expires_at,
     )
 
 
@@ -409,7 +662,7 @@ def require_repo_access(
 ) -> tuple[DashboardSession, dict[str, Any]]:
     """Verify authenticated user access AND trusted `REPO#{repo_id}/META` binding."""
     effective_role = min_role or ("write" if write else "read")
-    is_mutation = effective_role in {"write", "admin"} or write
+    is_mutation = request.method.upper() not in {"GET", "HEAD", "OPTIONS"}
     session = require_user(request)
     if is_mutation:
         verify_csrf(request, session)

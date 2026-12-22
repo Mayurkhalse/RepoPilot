@@ -57,6 +57,9 @@ class AppSettings(BaseSettings):
     auth_permission_cache_ttl_seconds: int = Field(
         default=300, ge=0, alias="AUTH_PERMISSION_CACHE_TTL_SECONDS"
     )
+    github_app_user_auth_enabled: bool = Field(default=False, alias="GITHUB_APP_USER_AUTH_ENABLED")
+    token_encryption_key: str = Field(default="", alias="TOKEN_ENCRYPTION_KEY")
+    notification_webhook_url: str = Field(default="", alias="NOTIFICATION_WEBHOOK_URL")
 
     # Internal scheduling
     internal_tick_secret: str = Field(default="", alias="INTERNAL_TICK_SECRET")
@@ -90,6 +93,8 @@ class AppSettings(BaseSettings):
             required["GEMINI_API_KEY"] = self.gemini_api_key
             required["GEMINI_CHAT_MODEL"] = self.gemini_chat_model
             required["GEMINI_EMBEDDING_MODEL"] = self.gemini_embedding_model
+        if self.github_app_user_auth_enabled:
+            required["TOKEN_ENCRYPTION_KEY"] = self.token_encryption_key
         return [name for name, val in required.items() if not str(val).strip()]
 
     def validate_for_production(self) -> None:

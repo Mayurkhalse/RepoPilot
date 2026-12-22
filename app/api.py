@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field, ValidationError
 from app.auth import (
     SESSION_COOKIE_NAME,
     build_github_authorize_url,
+    ensure_fresh_github_user_token,
+    exchange_github_app_user_code,
     exchange_github_oauth_code,
     get_auth_store,
     new_session,
@@ -249,10 +251,12 @@ def auth_login(request: Request, next_path: str = Query(default="/", alias="next
     state = secrets.token_urlsafe(32)
     auth_store.create_oauth_state(state, _safe_redirect_path(next_path), 600)
     redirect_uri = _resolve_oauth_redirect_uri(request)
+    use_app_user_auth = bool(getattr(settings, "github_app_user_auth_enabled", False))
     url = build_github_authorize_url(
         client_id=settings.github_oauth_client_id,
         redirect_uri=redirect_uri,
         state=state,
+        include_scope=not use_app_user_auth,
     )
     return RedirectResponse(url=url, status_code=302)
 
@@ -269,25 +273,62 @@ def auth_callback(request: Request, code: str = "", state: str = "") -> Any:
     if redirect_after is None:
         raise HTTPException(status_code=403, detail="invalid_or_expired_oauth_state")
     redirect_uri = _resolve_oauth_redirect_uri(request)
-    exchange_fn = (
-        getattr(request.app.state, "oauth_exchange_fn", None) or exchange_github_oauth_code
-    )
-    user_info, repo_perms = exchange_fn(
-        client_id=settings.github_oauth_client_id,
-        client_secret=settings.github_oauth_client_secret,
-        code=code,
-        redirect_uri=redirect_uri,
-    )
+    use_app_user_auth = bool(getattr(settings, "github_app_user_auth_enabled", False))
+    injected_exchange = getattr(request.app.state, "oauth_exchange_fn", None)
+    token_bundle: dict[str, Any] = {}
+    if injected_exchange is not None:
+        result = injected_exchange(
+            client_id=settings.github_oauth_client_id,
+            client_secret=settings.github_oauth_client_secret,
+            code=code,
+            redirect_uri=redirect_uri,
+        )
+        if len(result) == 3:
+            user_info, repo_perms, token_bundle = result
+        else:
+            user_info, repo_perms = result
+    elif use_app_user_auth:
+        user_info, repo_perms, token_bundle = exchange_github_app_user_code(
+            client_id=settings.github_oauth_client_id,
+            client_secret=settings.github_oauth_client_secret,
+            code=code,
+            redirect_uri=redirect_uri,
+        )
+    else:
+        user_info, repo_perms = exchange_github_oauth_code(
+            client_id=settings.github_oauth_client_id,
+            client_secret=settings.github_oauth_client_secret,
+            code=code,
+            redirect_uri=redirect_uri,
+        )
     user_id = int(user_info.get("id") or 0)
     login = str(user_info.get("login") or "").strip()
     if user_id <= 0 or not login:
         raise HTTPException(status_code=401, detail="invalid_github_user_profile")
+
+    access_enc = ""
+    refresh_enc = ""
+    token_cipher = getattr(request.app.state, "token_cipher", None)
+    if use_app_user_auth and token_cipher is None:
+        raise HTTPException(status_code=503, detail="token_encryption_not_configured")
+    if token_bundle and token_cipher is not None:
+        if token_bundle.get("access_token"):
+            access_enc = token_cipher.encrypt(str(token_bundle["access_token"]))
+        if token_bundle.get("refresh_token"):
+            refresh_enc = token_cipher.encrypt(str(token_bundle["refresh_token"]))
+
     session = new_session(
         github_user_id=user_id,
         github_login=login,
         avatar_url=str(user_info.get("avatar_url") or ""),
         repo_permissions=repo_perms,
         ttl_seconds=settings.dashboard_session_ttl_seconds,
+        github_access_token_enc=access_enc,
+        github_refresh_token_enc=refresh_enc,
+        token_expires_at=token_bundle.get("token_expires_at") if token_bundle else None,
+        refresh_token_expires_at=(
+            token_bundle.get("refresh_token_expires_at") if token_bundle else None
+        ),
     )
     auth_store.save_session(session)
     target = f"{settings.dashboard_origin.rstrip('/')}{_safe_redirect_path(redirect_after)}"
@@ -325,6 +366,7 @@ def auth_logout(request: Request) -> JSONResponse:
 @router.get("/auth/me")
 def auth_me(request: Request) -> dict[str, Any]:
     session = require_user(request)
+    session = ensure_fresh_github_user_token(request, session)
     return {"user": session.public_profile()}
 
 
@@ -370,17 +412,59 @@ def _build_repo_summary(store: Any, repo_id: str, meta: dict[str, Any]) -> dict[
 @router.get("/repos")
 def list_repos(request: Request) -> dict[str, Any]:
     session = require_user(request)
+    session = ensure_fresh_github_user_token(request, session)
     store = getattr(request.app.state, "store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="storage_unavailable")
+    perm_checker = getattr(request.app.state, "perm_checker", None)
+    auth_store = get_auth_store(request)
     repos: list[dict[str, Any]] = []
-    for repo_id in sorted(session.repo_permissions.keys()):
+    perms_changed = False
+    checked = 0
+    for repo_id in sorted(list(session.repo_permissions.keys())):
         if not session.can_read_repo(repo_id):
             continue
         meta = store.get_item(f"REPO#{repo_id}", "META", consistent_read=True)
         if meta is None:
             continue
+        if perm_checker is not None and checked < 20:
+            checked += 1
+            try:
+                live_perm = (
+                    str(
+                        perm_checker(
+                            repo_id=str(repo_id),
+                            full_name=str(meta.get("full_name") or ""),
+                            installation_id=int(meta.get("installation_id") or 0),
+                            login=session.github_login,
+                        )
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed: omit repo if live check errors
+                from core.logging import get_logger, log_event
+
+                log_event(
+                    get_logger(__name__),
+                    30,
+                    "Skipped repo in list_repos after live permission check error",
+                    repo_id=repo_id,
+                    error=type(exc).__name__,
+                )
+                continue
+            if live_perm != (session.repo_permissions.get(repo_id) or "").strip().lower():
+                perms_changed = True
+                if live_perm:
+                    session.repo_permissions[repo_id] = live_perm
+                else:
+                    session.repo_permissions.pop(repo_id, None)
+            if not session.can_read_repo(repo_id):
+                continue
         repos.append(_build_repo_summary(store, repo_id, meta))
+    if perms_changed:
+        auth_store.save_session(session)
     return {"repos": repos}
 
 
@@ -523,6 +607,23 @@ def mutate_repo_session(
                 session_id=active_sid,
                 date_label=utc_now().date().isoformat(),
             )
+            notif_service = getattr(request.app.state, "notification_service", None)
+            if notif_service is not None and not digest_info.get("idempotentHit"):
+                prefs = _load_notification_prefs(
+                    getattr(request.app.state, "pool", None), store, repo_id
+                )
+                if prefs.get("digestWebhookEnabled"):
+                    notif_service.notify(
+                        repo_id=repo_id,
+                        event_kind="digest_generated",
+                        dedup_key=f"digest#{repo_id}#{active_sid}",
+                        title="Welcome-back digest ready",
+                        summary=(
+                            f"{digest_info.get('eventCount', 0)} events archived "
+                            f"({digest_info.get('s3Key')})"
+                        ),
+                        target=f"session#{active_sid}",
+                    )
         except Exception:  # noqa: BLE001 - digest failure must not block ending session
             digest_info = {"error": "digest_generation_failed"}
     return {"ok": True, "active": False, "sessionId": active_sid, "digest": digest_info}
@@ -741,6 +842,293 @@ def _normalize_quarantine_item(repo_id: str, r: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _query_prefix_page(
+    store: Any,
+    pk: str,
+    sk_prefix: str,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Use SQL LIMIT/OFFSET when available (`PostgresStore`), else bounded slice fallback."""
+    if hasattr(store, "query_prefix_page"):
+        rows, total = store.query_prefix_page(pk, sk_prefix, limit=limit, offset=offset)
+        return list(rows), int(total)
+    all_rows = list(store.query_prefix(pk, sk_prefix))
+    return all_rows[offset : offset + limit], len(all_rows)
+
+
+class NotificationPreferencesRequest(BaseModel):
+    digest_issue_enabled: bool = False
+    digest_webhook_enabled: bool = True
+    incident_webhook_enabled: bool = True
+    approval_webhook_enabled: bool = True
+
+
+def _load_notification_prefs(pool: Any, store: Any, repo_id: str) -> dict[str, Any]:
+    if pool is not None:
+        try:
+            with pool.connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT digest_issue_enabled, digest_webhook_enabled,
+                           incident_webhook_enabled, approval_webhook_enabled,
+                           updated_by, updated_at
+                    FROM notification_preferences
+                    WHERE repo_id = %s
+                    """,
+                    (repo_id,),
+                )
+                row = cur.fetchone()
+            if row is not None:
+                return {
+                    "repoId": repo_id,
+                    "digestIssueEnabled": bool(row[0]),
+                    "digestWebhookEnabled": bool(row[1]),
+                    "incidentWebhookEnabled": bool(row[2]),
+                    "approvalWebhookEnabled": bool(row[3]),
+                    "updatedBy": str(row[4] or ""),
+                    "updatedAt": row[5].isoformat()
+                    if hasattr(row[5], "isoformat")
+                    else str(row[5]),
+                }
+        except Exception as exc:  # noqa: BLE001 - fall back to KV/defaults safely
+            from core.logging import get_logger, log_event
+
+            log_event(
+                get_logger(__name__),
+                30,
+                "Failed loading notification_preferences; falling back",
+                repo_id=repo_id,
+                error=type(exc).__name__,
+            )
+    kv = store.get_item(f"REPO#{repo_id}", "NOTIF#PREFS") if store is not None else None
+    if isinstance(kv, dict):
+        return {
+            "repoId": repo_id,
+            "digestIssueEnabled": bool(kv.get("digest_issue_enabled", False)),
+            "digestWebhookEnabled": bool(kv.get("digest_webhook_enabled", True)),
+            "incidentWebhookEnabled": bool(kv.get("incident_webhook_enabled", True)),
+            "approvalWebhookEnabled": bool(kv.get("approval_webhook_enabled", True)),
+            "updatedBy": str(kv.get("updated_by") or ""),
+            "updatedAt": str(kv.get("updated_at") or ""),
+        }
+    return {
+        "repoId": repo_id,
+        "digestIssueEnabled": False,
+        "digestWebhookEnabled": True,
+        "incidentWebhookEnabled": True,
+        "approvalWebhookEnabled": True,
+        "updatedBy": "",
+        "updatedAt": "",
+    }
+
+
+@router.get("/repos/{repo_id}/approvals")
+def list_pending_approvals(
+    request: Request,
+    repo_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    require_repo_access(request, repo_id, write=False)
+    store = request.app.state.store
+    if hasattr(store, "query_open_prs_page"):
+        rows, total = store.query_open_prs_page(
+            f"REPO#{repo_id}", "ITEM#pr#", limit=limit, offset=offset
+        )
+    else:
+        all_rows = [
+            r
+            for r in store.query_prefix(f"REPO#{repo_id}", "ITEM#pr#")
+            if int(r.get("number") or 0) > 0
+            and str(r.get("state") or "OPEN").strip().upper() not in {"CLOSED", "MERGED"}
+        ]
+        total = len(all_rows)
+        rows = all_rows[offset : offset + limit]
+    approvals: list[dict[str, Any]] = []
+    for row in rows:
+        num = int(row.get("number") or 0)
+        if num <= 0:
+            continue
+        detail = _load_pr_detail(store, repo_id, num)
+        approvals.append(
+            {
+                "repoId": repo_id,
+                "prNumber": num,
+                "title": detail["title"],
+                "headSha": detail["headSha"],
+                "ciStatus": detail["ciStatus"],
+                "guardVerdict": detail["guardVerdict"],
+                "approvals": detail["approvals"],
+                "vetoed": detail["vetoed"],
+                "mergeExecutionEnabled": False,
+                "updatedAt": detail["updatedAt"],
+            }
+        )
+    return {"approvals": approvals, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/repos/{repo_id}/jobs")
+def list_repo_jobs(
+    request: Request,
+    repo_id: str,
+    status: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    require_repo_access(request, repo_id, write=False)
+    job_queue = getattr(request.app.state, "job_queue", None)
+    if job_queue is None or not hasattr(job_queue, "list_repo_jobs"):
+        return {
+            "jobs": [],
+            "stats": {
+                "available": False,
+                "pending": 0,
+                "running": 0,
+                "done": 0,
+                "dead": 0,
+                "lastSuccessAt": None,
+                "oldestPendingAt": None,
+            },
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+        }
+    items, total = job_queue.list_repo_jobs(repo_id, status=status, limit=limit, offset=offset)
+    stats = job_queue.get_repo_stats(repo_id)
+    return {"jobs": items, "stats": stats, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/repos/{repo_id}/notifications")
+def list_repo_notifications(
+    request: Request,
+    repo_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    require_repo_access(request, repo_id, write=False)
+    notif_store = getattr(request.app.state, "notification_store", None)
+    notif_service = getattr(request.app.state, "notification_service", None)
+    if notif_store is None:
+        return {"deliveries": [], "total": 0, "webhookConfigured": False}
+    items, total = notif_store.list_deliveries(repo_id, limit=limit, offset=offset)
+    return {
+        "deliveries": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "webhookConfigured": bool(notif_service and notif_service.webhook_configured),
+    }
+
+
+@router.get("/repos/{repo_id}/notifications/preferences")
+def get_notification_preferences(request: Request, repo_id: str) -> dict[str, Any]:
+    require_repo_access(request, repo_id, write=False)
+    prefs = _load_notification_prefs(
+        getattr(request.app.state, "pool", None),
+        request.app.state.store,
+        repo_id,
+    )
+    return {"preferences": prefs}
+
+
+@router.put("/repos/{repo_id}/notifications/preferences")
+def update_notification_preferences(
+    request: Request,
+    repo_id: str,
+    body: NotificationPreferencesRequest,
+) -> dict[str, Any]:
+    session, _ = require_repo_access(request, repo_id, min_role="admin")
+    pool = getattr(request.app.state, "pool", None)
+    store = request.app.state.store
+    now_iso = utc_now().isoformat()
+    if pool is not None:
+        with pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO notification_preferences (
+                    repo_id, digest_issue_enabled, digest_webhook_enabled,
+                    incident_webhook_enabled, approval_webhook_enabled,
+                    updated_by, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (repo_id) DO UPDATE
+                  SET digest_issue_enabled = EXCLUDED.digest_issue_enabled,
+                      digest_webhook_enabled = EXCLUDED.digest_webhook_enabled,
+                      incident_webhook_enabled = EXCLUDED.incident_webhook_enabled,
+                      approval_webhook_enabled = EXCLUDED.approval_webhook_enabled,
+                      updated_by = EXCLUDED.updated_by,
+                      updated_at = NOW()
+                """,
+                (
+                    repo_id,
+                    body.digest_issue_enabled,
+                    body.digest_webhook_enabled,
+                    body.incident_webhook_enabled,
+                    body.approval_webhook_enabled,
+                    session.github_login,
+                ),
+            )
+            conn.commit()
+    else:
+        store.put_item(
+            {
+                "PK": f"REPO#{repo_id}",
+                "SK": "NOTIF#PREFS",
+                "digest_issue_enabled": body.digest_issue_enabled,
+                "digest_webhook_enabled": body.digest_webhook_enabled,
+                "incident_webhook_enabled": body.incident_webhook_enabled,
+                "approval_webhook_enabled": body.approval_webhook_enabled,
+                "updated_by": session.github_login,
+                "updated_at": now_iso,
+            }
+        )
+    prefs = _load_notification_prefs(pool, store, repo_id)
+    return {"ok": True, "preferences": prefs}
+
+
+@router.get("/repos/{repo_id}/scheduler/runs")
+def list_scheduler_runs(
+    request: Request,
+    repo_id: str,
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict[str, Any]:
+    require_repo_access(request, repo_id, min_role="admin")
+    pool = getattr(request.app.state, "pool", None)
+    if pool is None:
+        return {"runs": [], "scope": "system"}
+    try:
+        with pool.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, task_name, status, started_at, finished_at, summary, error
+                FROM scheduler_runs
+                ORDER BY started_at DESC, id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = cur.fetchall()
+    except Exception:  # noqa: BLE001 - safe fallback if migration not yet applied
+        return {"runs": []}
+    runs = [
+        {
+            "id": int(r[0]),
+            "taskName": str(r[1]),
+            "status": str(r[2]),
+            "startedAt": r[3].isoformat() if hasattr(r[3], "isoformat") else str(r[3]),
+            "finishedAt": (
+                r[4].isoformat() if r[4] is not None and hasattr(r[4], "isoformat") else None
+            ),
+            "summary": r[5] if isinstance(r[5], dict) else {},
+            "error": str(r[6]) if r[6] else None,
+        }
+        for r in rows
+    ]
+    return {"runs": runs, "scope": "system"}
+
+
 @router.get("/repos/{repo_id}/pull-requests")
 def list_pull_requests(
     request: Request,
@@ -750,12 +1138,13 @@ def list_pull_requests(
 ) -> dict[str, Any]:
     require_repo_access(request, repo_id, write=False)
     store = request.app.state.store
-    rows = store.query_prefix(f"REPO#{repo_id}", "ITEM#pr#")
-    valid = [row for row in rows if int(row.get("number") or 0) > 0]
-    total = len(valid)
+    rows, total = _query_prefix_page(
+        store, f"REPO#{repo_id}", "ITEM#pr#", limit=limit, offset=offset
+    )
     prs = [
         _load_pr_detail(store, repo_id, int(row["number"]))
-        for row in valid[offset : offset + limit]
+        for row in rows
+        if int(row.get("number") or 0) > 0
     ]
     return {"pullRequests": prs, "total": total, "limit": limit, "offset": offset}
 
@@ -775,9 +1164,10 @@ def list_issues(
 ) -> dict[str, Any]:
     require_repo_access(request, repo_id, write=False)
     store = request.app.state.store
-    rows = store.query_prefix(f"REPO#{repo_id}", "ITEM#issue#")
-    total = len(rows)
-    issues = [_normalize_issue(repo_id, r) for r in rows[offset : offset + limit]]
+    rows, total = _query_prefix_page(
+        store, f"REPO#{repo_id}", "ITEM#issue#", limit=limit, offset=offset
+    )
+    issues = [_normalize_issue(repo_id, r) for r in rows]
     return {"issues": issues, "total": total, "limit": limit, "offset": offset}
 
 
@@ -870,9 +1260,21 @@ def get_policy(request: Request, repo_id: str) -> dict[str, Any]:
     saved = store.get_item(f"REPO#{repo_id}", "POLICY#CURRENT", consistent_read=True)
     if saved and isinstance(saved.get("config"), dict):
         cfg = Config.model_validate(saved["config"])
-    else:
-        cfg = _load_repo_config(store, getattr(request.app.state, "object_store", None), repo_id)
-    return {"policy": json.loads(cfg.model_dump_json())}
+        return {
+            "policy": json.loads(cfg.model_dump_json()),
+            "source": "policy_current",
+            "version": int(cfg.version),
+            "updatedBy": str(saved.get("updated_by") or ""),
+            "updatedAt": str(saved.get("updated_at") or ""),
+        }
+    cfg = _load_repo_config(store, getattr(request.app.state, "object_store", None), repo_id)
+    return {
+        "policy": json.loads(cfg.model_dump_json()),
+        "source": "default_or_snapshot",
+        "version": int(cfg.version),
+        "updatedBy": "",
+        "updatedAt": "",
+    }
 
 
 @router.put("/repos/{repo_id}/policy")
@@ -917,10 +1319,11 @@ def list_digests(
 ) -> dict[str, Any]:
     require_repo_access(request, repo_id, write=False)
     store = request.app.state.store
-    rows = store.query_prefix(f"REPO#{repo_id}", "DIGEST#")
-    total = len(rows)
+    rows, total = _query_prefix_page(
+        store, f"REPO#{repo_id}", "DIGEST#", limit=limit, offset=offset
+    )
     return {
-        "digests": rows[offset : offset + limit],
+        "digests": rows,
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -944,6 +1347,18 @@ def generate_digest(request: Request, repo_id: str, session_id: str) -> dict[str
         session_id=session_id,
         date_label=utc_now().date().isoformat(),
     )
+    notif_service = getattr(request.app.state, "notification_service", None)
+    if notif_service is not None and not digest.get("idempotentHit"):
+        prefs = _load_notification_prefs(getattr(request.app.state, "pool", None), store, repo_id)
+        if prefs.get("digestWebhookEnabled"):
+            notif_service.notify(
+                repo_id=repo_id,
+                event_kind="digest_generated",
+                dedup_key=f"digest#{repo_id}#{session_id}",
+                title="Welcome-back digest ready",
+                summary=f"{digest.get('eventCount', 0)} events archived ({digest.get('s3Key')})",
+                target=f"session#{session_id}",
+            )
     return {"ok": True, "digest": digest}
 
 
@@ -1015,6 +1430,18 @@ def approve_pr(
             summary=f"Maintainer approval recorded for pr#{pr_number} at {live_sha[:8]}",
             decision="maintainer_ack",
         )
+    notif_service = getattr(request.app.state, "notification_service", None)
+    if notif_service is not None:
+        prefs = _load_notification_prefs(getattr(request.app.state, "pool", None), store, repo_id)
+        if prefs.get("approvalWebhookEnabled"):
+            notif_service.notify(
+                repo_id=repo_id,
+                event_kind="pr_approved",
+                dedup_key=f"approval#{repo_id}#{pr_number}#{live_sha[:12]}#{session.github_login}",
+                title=f"PR #{pr_number} approved",
+                summary=f"Approved at {live_sha[:8]} by {session.github_login}",
+                target=f"pr#{pr_number}",
+            )
     return {
         "ok": True,
         "repoId": repo_id,
@@ -1149,4 +1576,16 @@ def declare_incident(
         level=body.level,
         trigger=f"{body.trigger} (by {session.github_login})",
     )
+    notif_service = getattr(request.app.state, "notification_service", None)
+    if notif_service is not None:
+        prefs = _load_notification_prefs(getattr(request.app.state, "pool", None), store, repo_id)
+        if prefs.get("incidentWebhookEnabled"):
+            notif_service.notify(
+                repo_id=repo_id,
+                event_kind="incident_level_changed",
+                dedup_key=f"incident#{repo_id}#{rec.incident_id}",
+                title=f"Incident level {rec.level}",
+                summary=f"{body.trigger} (by {session.github_login})",
+                target=f"incident#{rec.incident_id}",
+            )
     return {"ok": True, "incidentId": rec.incident_id, "level": rec.level}

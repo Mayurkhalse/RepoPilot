@@ -1,0 +1,31 @@
+name: scheduler-tick
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduler-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Call RepoPilot /internal/tick
+        env:
+          RENDER_BACKEND_URL: ${{ secrets.RENDER_BACKEND_URL }}
+          INTERNAL_TICK_SECRET: ${{ secrets.INTERNAL_TICK_SECRET }}
+        run: |
+          if [ -z "$RENDER_BACKEND_URL" ] || [ -z "$INTERNAL_TICK_SECRET" ]; then
+            echo "Skipping tick: RENDER_BACKEND_URL or INTERNAL_TICK_SECRET secret not configured."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error --max-time 45 \
+            -X POST "${RENDER_BACKEND_URL%/}/internal/tick" \
+            -H "Authorization: Bearer ${INTERNAL_TICK_SECRET}"

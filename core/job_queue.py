@@ -300,3 +300,128 @@ class PostgresJobQueue:
                 return requeued, dead
         except Exception as exc:
             raise ExternalServiceError(f"PostgreSQL lease recovery failed: {exc}") from exc
+
+    @staticmethod
+    def _like_repo_prefix(repo_id: str) -> str:
+        """Escape SQL LIKE wildcards so repo IDs cannot match other repositories."""
+        escaped = str(repo_id).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return f"{escaped}#%"
+
+    def get_repo_stats(self, repo_id: str) -> dict[str, Any]:
+        """Return bounded queue health stats scoped strictly to `repo_id`."""
+        prefix = self._like_repo_prefix(repo_id)
+        counts = {"pending": 0, "running": 0, "done": 0, "dead": 0}
+        last_done_at: str | None = None
+        oldest_pending_at: str | None = None
+        try:
+            with self._pool.connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT status, COUNT(*) FROM jobs
+                    WHERE group_key LIKE %s ESCAPE '\\'
+                    GROUP BY status
+                    """,
+                    (prefix,),
+                )
+                for status, cnt in cur.fetchall():
+                    if str(status) in counts:
+                        counts[str(status)] = int(cnt)
+                cur.execute(
+                    """
+                    SELECT MAX(updated_at) FROM jobs
+                    WHERE group_key LIKE %s ESCAPE '\\' AND status = 'done'
+                    """,
+                    (prefix,),
+                )
+                row_done = cur.fetchone()
+                if row_done and row_done[0] is not None:
+                    last_done_at = row_done[0].isoformat()
+                cur.execute(
+                    """
+                    SELECT MIN(created_at) FROM jobs
+                    WHERE group_key LIKE %s ESCAPE '\\' AND status = 'pending'
+                    """,
+                    (prefix,),
+                )
+                row_pend = cur.fetchone()
+                if row_pend and row_pend[0] is not None:
+                    oldest_pending_at = row_pend[0].isoformat()
+            return {
+                "available": True,
+                **counts,
+                "lastSuccessAt": last_done_at,
+                "oldestPendingAt": oldest_pending_at,
+            }
+        except Exception as exc:
+            raise ExternalServiceError(f"PostgreSQL queue stats failed: {exc}") from exc
+
+    def list_repo_jobs(
+        self,
+        repo_id: str,
+        *,
+        status: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return paginated job execution history scoped strictly to `repo_id`."""
+        prefix = self._like_repo_prefix(repo_id)
+        bounded_limit = max(1, min(200, int(limit)))
+        bounded_offset = max(0, int(offset))
+        valid_status = status if status in {"pending", "running", "done", "dead"} else ""
+        try:
+            with self._pool.connection() as conn, conn.cursor() as cur:
+                if valid_status:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM jobs "
+                        "WHERE group_key LIKE %s ESCAPE '\\' AND status = %s",
+                        (prefix, valid_status),
+                    )
+                    total = int((cur.fetchone() or (0,))[0])
+                    cur.execute(
+                        """
+                        SELECT id, group_key, status, attempts, max_attempts,
+                               last_error, created_at, updated_at,
+                               payload->>'event_name'
+                        FROM jobs
+                        WHERE group_key LIKE %s ESCAPE '\\' AND status = %s
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT %s OFFSET %s
+                        """,
+                        (prefix, valid_status, bounded_limit, bounded_offset),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE group_key LIKE %s ESCAPE '\\'",
+                        (prefix,),
+                    )
+                    total = int((cur.fetchone() or (0,))[0])
+                    cur.execute(
+                        """
+                        SELECT id, group_key, status, attempts, max_attempts,
+                               last_error, created_at, updated_at,
+                               payload->>'event_name'
+                        FROM jobs
+                        WHERE group_key LIKE %s ESCAPE '\\'
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT %s OFFSET %s
+                        """,
+                        (prefix, bounded_limit, bounded_offset),
+                    )
+                rows = cur.fetchall()
+            items = [
+                {
+                    "id": int(r[0]),
+                    "groupKey": str(r[1]),
+                    "status": str(r[2]),
+                    "attempts": int(r[3]),
+                    "maxAttempts": int(r[4]),
+                    "lastError": str(r[5]) if r[5] else None,
+                    "createdAt": r[6].isoformat() if hasattr(r[6], "isoformat") else str(r[6]),
+                    "updatedAt": r[7].isoformat() if hasattr(r[7], "isoformat") else str(r[7]),
+                    "eventName": str(r[8] or ""),
+                }
+                for r in rows
+            ]
+            return items, total
+        except Exception as exc:
+            raise ExternalServiceError(f"PostgreSQL list_repo_jobs failed: {exc}") from exc
