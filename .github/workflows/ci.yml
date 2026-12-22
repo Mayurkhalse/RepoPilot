@@ -74,7 +74,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e ".[dev,agent,numpy]"
+      - run: pip install -e ".[dev,agent,numpy,free]"
       - run: pytest tests/integration -m "not live and not aws" --cov --cov-report= -v
         env:
           COVERAGE_FILE: .coverage.integration
