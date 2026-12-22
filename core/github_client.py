@@ -21,6 +21,10 @@ from core.errors import ExternalServiceError
 from core.models import FileChange
 
 
+class BranchNotFoundError(ExternalServiceError):
+    """Raised when GitHub explicitly returns HTTP 404 for a branch ref."""
+
+
 class GitHubReadClient(Protocol):
     def get_issue(self, full_name: str, number: int) -> dict[str, Any]: ...
 
@@ -424,7 +428,7 @@ class GitHubRESTClient:
             payload["commit_title"] = commit_title
         return dict(self._request("PUT", f"/repos/{full_name}/pulls/{number}/merge", json=payload))
 
-    def get_repo_source_snapshot(
+    def get_repo_source_snapshot_with_meta(
         self,
         full_name: str,
         ref: str,
@@ -432,11 +436,20 @@ class GitHubRESTClient:
         max_files: int = 100,
         max_file_bytes: int = 100_000,
         max_total_bytes: int = 1_500_000,
-    ) -> dict[str, str]:
-        """Fetch a strictly bounded, read-only source file snapshot at `ref`.
+    ) -> dict[str, Any]:
+        """Fetch a bounded read-only source snapshot along with completeness metadata.
 
-        Uses GitHub's recursive tree API + contents endpoint. Skips excluded directories,
-        unsupported extensions, oversized blobs, symlinks, and unsafe paths.
+        Returns a dict with:
+        - `files`: dict[str, str]
+        - `complete`: bool
+        - `partial`: bool
+        - `tree_truncated`: bool
+        - `max_files_reached`: bool
+        - `max_bytes_reached`: bool
+        - `eligible_files`: int
+        - `fetched_files`: int
+        - `skipped_files`: int
+        - `skip_reasons`: dict[str, int]
         """
         allowed_exts = frozenset(
             {
@@ -471,49 +484,149 @@ class GitHubRESTClient:
         )
         tree_resp = self._request("GET", f"/repos/{full_name}/git/trees/{ref}?recursive=1")
         if not isinstance(tree_resp, dict):
-            return {}
+            return {
+                "files": {},
+                "complete": False,
+                "partial": True,
+                "tree_truncated": False,
+                "max_files_reached": False,
+                "max_bytes_reached": False,
+                "eligible_files": 0,
+                "fetched_files": 0,
+                "skipped_files": 0,
+                "skip_reasons": {"invalid_tree_response": 1},
+            }
+        tree_truncated = bool(tree_resp.get("truncated", False))
         entries = tree_resp.get("tree")
         if not isinstance(entries, list):
-            return {}
+            return {
+                "files": {},
+                "complete": False,
+                "partial": True,
+                "tree_truncated": tree_truncated,
+                "max_files_reached": False,
+                "max_bytes_reached": False,
+                "eligible_files": 0,
+                "fetched_files": 0,
+                "skipped_files": 0,
+                "skip_reasons": {"invalid_tree_entries": 1},
+            }
+
         files: dict[str, str] = {}
+        skip_reasons: dict[str, int] = {}
+
+        def _skip(reason: str) -> None:
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
+        eligible_files = 0
+        max_files_reached = False
+        max_bytes_reached = False
         total_bytes = 0
         for entry in entries:
-            if len(files) >= max_files or total_bytes >= max_total_bytes:
-                break
             if not isinstance(entry, dict) or entry.get("type") != "blob":
                 continue
             path = str(entry.get("path") or "")
             if not path or path.startswith(("/", "\\")) or "\\" in path or ".." in path.split("/"):
+                _skip("unsafe_path")
                 continue
             parts = path.split("/")
             if any(part in excluded_dirs for part in parts[:-1]):
+                _skip("excluded_dir")
                 continue
             lower_name = parts[-1].lower()
             if not any(lower_name.endswith(ext) for ext in allowed_exts):
+                _skip("unsupported_extension")
                 continue
+            eligible_files += 1
             size = int(entry.get("size") or 0)
-            if size <= 0 or size > max_file_bytes:
+            if size <= 0:
+                _skip("empty_file")
+                continue
+            if size > max_file_bytes:
+                _skip("file_too_large")
+                continue
+            if len(files) >= max_files:
+                max_files_reached = True
+                _skip("max_files_limit")
+                continue
+            if total_bytes >= max_total_bytes or total_bytes + size > max_total_bytes:
+                max_bytes_reached = True
+                _skip("max_total_bytes_limit")
                 continue
             blob = self._request("GET", f"/repos/{full_name}/contents/{path}?ref={ref}")
             if not isinstance(blob, dict) or blob.get("encoding") != "base64":
+                _skip("unreadable_blob")
                 continue
             raw_b64 = str(blob.get("content") or "")
             try:
                 raw_bytes = base64.b64decode(raw_b64)
             except ValueError:
+                _skip("invalid_base64")
                 continue
-            if len(raw_bytes) > max_file_bytes or total_bytes + len(raw_bytes) > max_total_bytes:
+            if len(raw_bytes) > max_file_bytes:
+                _skip("file_too_large")
+                continue
+            if total_bytes + len(raw_bytes) > max_total_bytes:
+                max_bytes_reached = True
+                _skip("max_total_bytes_limit")
                 continue
             try:
                 files[path] = raw_bytes.decode("utf-8")
             except UnicodeDecodeError:
+                _skip("non_utf8")
                 continue
             total_bytes += len(raw_bytes)
-        return files
+
+        skipped_files = sum(skip_reasons.values())
+        partial = bool(
+            tree_truncated
+            or max_files_reached
+            or max_bytes_reached
+            or skip_reasons.get("file_too_large", 0) > 0
+            or skip_reasons.get("unreadable_blob", 0) > 0
+        )
+        return {
+            "files": files,
+            "complete": not partial,
+            "partial": partial,
+            "tree_truncated": tree_truncated,
+            "max_files_reached": max_files_reached,
+            "max_bytes_reached": max_bytes_reached,
+            "eligible_files": eligible_files,
+            "fetched_files": len(files),
+            "skipped_files": skipped_files,
+            "skip_reasons": skip_reasons,
+        }
+
+    def get_repo_source_snapshot(
+        self,
+        full_name: str,
+        ref: str,
+        *,
+        max_files: int = 100,
+        max_file_bytes: int = 100_000,
+        max_total_bytes: int = 1_500_000,
+    ) -> dict[str, str]:
+        """Backwards-compatible wrapper returning only the fetched `{path: content}` map."""
+        snap = self.get_repo_source_snapshot_with_meta(
+            full_name,
+            ref,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+        )
+        return dict(snap["files"])
 
     def get_branch_sha(self, full_name: str, branch: str) -> str:
-        """Return the current commit SHA at `refs/heads/{branch}`."""
-        resp = self._request("GET", f"/repos/{full_name}/git/ref/heads/{branch}")
+        """Return the current commit SHA at `refs/heads/{branch}` (404 -> BranchNotFoundError)."""
+        raw_resp = self._request_response("GET", f"/repos/{full_name}/git/ref/heads/{branch}")
+        if raw_resp.status_code == 404:
+            raise BranchNotFoundError(f"branch_not_found:{branch}")
+        if raw_resp.status_code >= 400:
+            raise ExternalServiceError(
+                f"GitHub get_branch_sha failed ({raw_resp.status_code}) for {branch}"
+            )
+        resp = raw_resp.json()
         if not isinstance(resp, dict):
             raise ExternalServiceError(f"Unexpected branch ref response for {branch}")
         obj = resp.get("object")

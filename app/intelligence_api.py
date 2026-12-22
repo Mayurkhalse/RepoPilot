@@ -24,6 +24,7 @@ from core.intelligence.sandbox import (
     LANGUAGE_ADAPTERS,
     SUPPORTED_FORGES,
     SandboxRunner,
+    probe_os_sandbox,
 )
 from core.intelligence.test_gen import generate_test_proposal
 from core.models import utc_now
@@ -277,7 +278,12 @@ def get_languages_and_forges(request: Request, repo_id: str) -> dict[str, Any]:
         }
         for a in LANGUAGE_ADAPTERS.values()
     ]
-    return {"detected": detected, "adapters": adapters, "forges": SUPPORTED_FORGES}
+    return {
+        "detected": detected,
+        "adapters": adapters,
+        "forges": SUPPORTED_FORGES,
+        "sandboxHostStatus": probe_os_sandbox(),
+    }
 
 
 @router.get("/sandbox-runs")

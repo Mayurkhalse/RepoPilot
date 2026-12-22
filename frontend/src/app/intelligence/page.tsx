@@ -99,6 +99,14 @@ export default function IntelligencePage() {
     cycleCount?: number;
     status?: string;
     reason?: string;
+    complete?: boolean;
+    partial?: boolean;
+    treeTruncated?: boolean;
+    maxFilesReached?: boolean;
+    maxBytesReached?: boolean;
+    eligibleFiles?: number;
+    fetchedFiles?: number;
+    skippedFiles?: number;
     updated_at?: string;
   } | null>(null);
 
@@ -291,10 +299,24 @@ export default function IntelligencePage() {
             <div className="flex flex-wrap items-center gap-2 text-fg-muted">
               <Badge tone={scanBadgeTone}>{latestScan.status ?? "unknown"}</Badge>
               <span>
-                <span className="font-mono text-fg">{latestScan.fileCount ?? 0}</span> files,{" "}
-                <span className="font-mono text-fg">{latestScan.cycleCount ?? 0}</span> cycles (
+                <span className="font-mono text-fg">{latestScan.fileCount ?? 0}</span> files
+                {latestScan.eligibleFiles !== undefined
+                  ? ` / ${latestScan.eligibleFiles} eligible`
+                  : ""}
+                , <span className="font-mono text-fg">{latestScan.cycleCount ?? 0}</span> cycles (
                 {latestScan.trigger ?? "manual"})
               </span>
+              {latestScan.partial && (
+                <Badge tone="attention">Partial snapshot</Badge>
+              )}
+              {latestScan.skippedFiles ? (
+                <span className="text-fg-muted">
+                  ({latestScan.skippedFiles} skipped
+                  {latestScan.treeTruncated ? ", tree truncated" : ""}
+                  {latestScan.maxFilesReached ? ", max files hit" : ""}
+                  {latestScan.maxBytesReached ? ", max bytes hit" : ""})
+                </span>
+              ) : null}
               {latestScan.reason && (
                 <span className="text-attention">Reason: {latestScan.reason}</span>
               )}

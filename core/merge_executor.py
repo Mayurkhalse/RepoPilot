@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core.ddb import repo_meta_key, verify_repo_installation_binding
 from core.errors import AuthorizationError, ExternalServiceError
+from core.github_client import BranchNotFoundError
 from core.ids import new_ulid
 from core.intelligence.jobs import NonRetryableJobError, normalize_and_validate_rel_path
 from core.logging import get_logger, log_event
@@ -171,6 +172,13 @@ def _audit_sk(exec_id: str, seq: int) -> str:
 
 def _lock_sk() -> str:
     return "MERGE_EXEC_LOCK#ACTIVE"
+
+
+def _git_blob_sha(content: str) -> str:
+    """Compute canonical Git SHA-1 blob digest for idempotent commit reconciliation (ME-M2)."""
+    raw = content.encode("utf-8")
+    header = f"blob {len(raw)}\0".encode("ascii")
+    return hashlib.sha1(header + raw, usedforsecurity=False).hexdigest()
 
 
 def _branch_name_for(exec_id: str) -> str:
@@ -393,11 +401,14 @@ def approve_execution_proposal(
     approver: str,
     proposal_digest: str,
     note: str = "",
+    require_distinct_approver: bool = True,
 ) -> dict[str, Any]:
     """Explicitly approve a `pending_approval` proposal bound to its exact digest."""
     record = get_execution_record(store, repo_id, exec_id)
     if record is None:
         raise KeyError("execution_not_found")
+    if require_distinct_approver and str(record.get("createdBy") or "") == approver:
+        raise NonRetryableJobError("self_approval_forbidden")
     live_digest = compute_proposal_digest(
         base_branch=str(record["baseBranch"]),
         expected_base_sha=str(record["expectedBaseSha"]),
@@ -560,6 +571,45 @@ def _release_repo_lock(store: Any, repo_id: str, exec_id: str) -> None:
         pass
 
 
+def _record_retry_audit(
+    store: Any,
+    record: dict[str, Any],
+    *,
+    actor: str,
+    error_name: str,
+) -> dict[str, Any]:
+    """ME-M1: Record a transient retryable failure WITHOUT transitioning to terminal `failed`."""
+    now_iso = utc_now().isoformat()
+    audit_log = list(record.get("auditLog") or [])
+    seq = len(audit_log) + 1
+    current = str(record.get("status") or "")
+    retry_count = int(record.get("retryCount") or 0) + 1
+    entry = {
+        "seq": seq,
+        "from": current,
+        "to": current,
+        "actor": actor,
+        "reason": f"transient_retry:{error_name}"[:300],
+        "at": now_iso,
+    }
+    audit_log.append(entry)
+    updated = dict(record)
+    updated["auditLog"] = audit_log
+    updated["retryCount"] = retry_count
+    updated["lastRetryError"] = error_name[:120]
+    updated["updated_at"] = now_iso
+    store.put_item(updated)
+    store.put_item(
+        {
+            "PK": f"REPO#{record['repoId']}",
+            "SK": _audit_sk(str(record["execId"]), seq),
+            "execId": record["execId"],
+            **entry,
+        }
+    )
+    return updated
+
+
 def execute_merge_proposal(
     *,
     store: Any,
@@ -570,6 +620,7 @@ def execute_merge_proposal(
     gh_write_factory: Callable[[str, int], Any] | None = None,
     permission_preflight: Callable[[int], dict[str, bool]] | None = None,
     notification_service: Any | None = None,
+    is_final_attempt: bool = False,
 ) -> dict[str, Any]:
     """Execute an approved proposal by creating a branch, commits, and PR (NEVER merges)."""
     if not merge_executor_enabled:
@@ -578,15 +629,18 @@ def execute_merge_proposal(
     record = get_execution_record(store, repo_id, exec_id)
     if record is None:
         raise NonRetryableJobError("execution_not_found")
-    if record["status"] == "cancelled":
-        return record
-    if record["status"] == "completed":
+    if record["status"] in {"cancelled", "rejected", "stale", "completed"}:
         return record
 
     if not _acquire_repo_lock(store, repo_id, exec_id):
         raise ExternalServiceError("repo_execution_lock_busy")
 
     try:
+        # Re-read under lock so concurrent cancel/reject cannot be bypassed by retry.
+        record = get_execution_record(store, repo_id, exec_id) or record
+        if record["status"] in {"cancelled", "rejected", "stale", "completed"}:
+            return record
+
         # Step 1: Verify approval & policy before moving to validating
         try:
             verify_approval_valid(record)
@@ -633,15 +687,27 @@ def execute_merge_proposal(
                 raise AuthorizationError(f"incomplete_installation_binding:{repo_id}")
             verify_repo_installation_binding(store, repo_id, inst_id)
 
-            # Permission preflight BEFORE any write call
-            if permission_preflight is not None:
+            # ME-H1: Mandatory permission preflight BEFORE any write call (fail closed).
+            if permission_preflight is None or not callable(permission_preflight):
+                raise NonRetryableJobError("permission_preflight_required")
+            try:
                 perms = permission_preflight(inst_id)
-                missing = [p for p in REQUIRED_WRITE_PERMISSIONS if not perms.get(p)]
-                if missing:
-                    raise NonRetryableJobError(f"missing_github_permissions:{','.join(missing)}")
+            except Exception as exc:
+                raise NonRetryableJobError(
+                    f"permission_preflight_failed:{type(exc).__name__}"
+                ) from exc
+            if not isinstance(perms, dict):
+                raise NonRetryableJobError("permission_preflight_invalid_response")
+            missing = [p for p in REQUIRED_WRITE_PERMISSIONS if not perms.get(p)]
+            if missing:
+                raise NonRetryableJobError(f"missing_github_permissions:{','.join(missing)}")
 
             if gh_write_factory is None:
                 raise NonRetryableJobError("github_write_client_unavailable")
+
+            exec_branch = str(record["executionBranch"])
+            if not re.match(r"^repopilot/exec-[a-z0-9\-]{1,24}$", exec_branch):
+                raise NonRetryableJobError("invalid_execution_branch_name")
 
             if record["status"] == "validating":
                 record = transition_execution_state(
@@ -672,12 +738,12 @@ def execute_merge_proposal(
                     )
                     raise NonRetryableJobError("stale_base_sha")
 
-                # Step 3: Idempotent branch creation
+                # Step 3: Idempotent branch creation (ME-L1: only 404 means missing branch)
                 if record["status"] == "executing":
                     existing_branch_sha: str | None = None
                     try:
                         existing_branch_sha = gh.get_branch_sha(full_name, exec_branch)
-                    except Exception:  # noqa: BLE001 - branch does not exist yet
+                    except BranchNotFoundError:
                         existing_branch_sha = None
                     if not existing_branch_sha:
                         gh.create_branch(full_name, exec_branch, expected_sha)
@@ -689,24 +755,29 @@ def execute_merge_proposal(
                         reason=f"branch:{exec_branch}",
                     )
 
-                # Step 4: Commit approved changes (idempotent per file sha lookup)
-                head_sha = expected_sha
-                for ch in record.get("changes") or []:
-                    path = validate_safe_change_path(str(ch["path"]))
-                    existing_sha = gh.get_file_sha(full_name, path, exec_branch)
-                    commit_resp = gh.commit_file_change(
-                        full_name,
-                        path=path,
-                        content=str(ch["content"]),
-                        message=f"{record['title']} [exec:{exec_id[:10]}]",
-                        branch=exec_branch,
-                        sha=existing_sha,
-                    )
-                    commit_obj = (
-                        commit_resp.get("commit") if isinstance(commit_resp, dict) else None
-                    )
-                    if isinstance(commit_obj, dict) and commit_obj.get("sha"):
-                        head_sha = str(commit_obj["sha"])
+                # Step 4: Idempotent commit reconciliation (ME-M2: skip matching Git blob SHAs)
+                head_sha = str(record.get("headCommitSha") or expected_sha)
+                if record["status"] == "branch_created":
+                    for ch in record.get("changes") or []:
+                        path = validate_safe_change_path(str(ch["path"]))
+                        content_str = str(ch["content"])
+                        desired_blob_sha = _git_blob_sha(content_str)
+                        existing_sha = gh.get_file_sha(full_name, path, exec_branch)
+                        if existing_sha == desired_blob_sha:
+                            continue
+                        commit_resp = gh.commit_file_change(
+                            full_name,
+                            path=path,
+                            content=content_str,
+                            message=f"{record['title']} [exec:{exec_id[:10]}]",
+                            branch=exec_branch,
+                            sha=existing_sha,
+                        )
+                        commit_obj = (
+                            commit_resp.get("commit") if isinstance(commit_resp, dict) else None
+                        )
+                        if isinstance(commit_obj, dict) and commit_obj.get("sha"):
+                            head_sha = str(commit_obj["sha"])
 
                 # Step 5: Idempotent PR creation (NEVER merges automatically!)
                 if record["status"] == "branch_created":
@@ -789,7 +860,7 @@ def execute_merge_proposal(
                 target=f"pr#{record.get('pullRequestNumber')}",
             )
             return record
-        except NonRetryableJobError as exc:
+        except (NonRetryableJobError, AuthorizationError) as exc:
             # Refresh current status before recording failure (avoid illegal double transition)
             latest = get_execution_record(store, repo_id, exec_id) or record
             if latest["status"] not in {"failed", "stale", "cancelled", "completed"}:
@@ -812,16 +883,20 @@ def execute_merge_proposal(
             )
             raise
         except Exception as exc:
+            # ME-M1: Keep transient failures retryable unless this is the final attempt.
             latest = get_execution_record(store, repo_id, exec_id) or record
             if latest["status"] not in {"failed", "stale", "cancelled", "completed"}:
-                transition_execution_state(
-                    store,
-                    latest,
-                    "failed",
-                    actor=actor,
-                    reason=type(exc).__name__,
-                    extra_updates={"failureReason": type(exc).__name__},
-                )
+                if is_final_attempt:
+                    transition_execution_state(
+                        store,
+                        latest,
+                        "failed",
+                        actor=actor,
+                        reason=f"retries_exhausted:{type(exc).__name__}",
+                        extra_updates={"failureReason": f"retries_exhausted:{type(exc).__name__}"},
+                    )
+                else:
+                    _record_retry_audit(store, latest, actor=actor, error_name=type(exc).__name__)
             raise
     finally:
         _release_repo_lock(store, repo_id, exec_id)

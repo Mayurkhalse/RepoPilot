@@ -483,6 +483,15 @@ export const repoPilotApi = {
       cycleCount?: number;
       status?: string;
       reason?: string;
+      complete?: boolean;
+      partial?: boolean;
+      treeTruncated?: boolean;
+      maxFilesReached?: boolean;
+      maxBytesReached?: boolean;
+      eligibleFiles?: number;
+      fetchedFiles?: number;
+      skippedFiles?: number;
+      skipReasons?: Record<string, number>;
       updated_at?: string;
     } | null;
   }> {

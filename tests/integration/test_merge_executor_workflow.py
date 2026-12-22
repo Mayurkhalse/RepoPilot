@@ -63,9 +63,11 @@ class _FakeGitHubWriteClient:
         self.merge_called = False
 
     def get_branch_sha(self, full_name: str, branch: str) -> str:
+        from core.github_client import BranchNotFoundError
+
         del full_name
         if branch not in self.branches:
-            raise RuntimeError(f"branch_not_found:{branch}")
+            raise BranchNotFoundError(f"branch_not_found:{branch}")
         return self.branches[branch]
 
     def create_branch(self, full_name: str, branch_name: str, base_sha: str) -> dict[str, Any]:
@@ -124,9 +126,18 @@ class _FakeGitHubWriteClient:
 
 
 class _FakeTokenProvider:
-    def __init__(self, gh: _FakeGitHubWriteClient) -> None:
+    def __init__(self, gh: _FakeGitHubWriteClient, *, contents_write: bool = True) -> None:
         self._gh = gh
+        self._contents_write = contents_write
         self.permissions_used: list[dict[str, str]] = []
+
+    def get_permissions(self, inst_id: int) -> dict[str, str]:
+        del inst_id
+        return {
+            "metadata": "read",
+            "contents": "write" if self._contents_write else "read",
+            "pull_requests": "write",
+        }
 
     def client(self, inst_id: int, *, permissions: dict[str, str]) -> _FakeGitHubWriteClient:
         del inst_id
@@ -211,11 +222,30 @@ def test_default_disabled_api_auth_csrf_and_isolation() -> None:
         assert ex["status"] == "pending_approval"
         assert ex["autoMergeAllowed"] is False
 
-        # Approve allowed while disabled
+        # Approve as alice (creator) is blocked by default dual-control (ME-L2)
+        r_self_approve = client.post(
+            f"/api/repos/42/merge-executions/{ex['execId']}/approve",
+            json={"proposal_digest": ex["proposalDigest"], "note": "Self approve"},
+            headers=headers,
+        )
+        assert r_self_approve.status_code == 400
+        assert r_self_approve.json()["detail"] == "self_approval_forbidden"
+
+        # Approve as bob (distinct maintainer) allowed while disabled
+        r_login2 = client.get("/api/auth/login", follow_redirects=False)
+        state2 = r_login2.headers["location"].split("state=")[1].split("&")[0]
+        client.app.state.oauth_exchange_fn = lambda **_kw: (  # type: ignore[attr-defined]
+            {"id": 2, "login": "bob", "avatar_url": ""},
+            {"42": "admin"},
+        )
+        client.get(f"/api/auth/callback?code=ok2&state={state2}", follow_redirects=False)
+        csrf2 = client.get("/api/auth/me").json()["user"]["csrfToken"]
+        headers2 = {"X-CSRF-Token": csrf2}
+
         r_approve = client.post(
             f"/api/repos/42/merge-executions/{ex['execId']}/approve",
             json={"proposal_digest": ex["proposalDigest"], "note": "Looks safe"},
-            headers=headers,
+            headers=headers2,
         )
         assert r_approve.status_code == 200
         assert r_approve.json()["execution"]["status"] == "approved"
@@ -223,7 +253,7 @@ def test_default_disabled_api_auth_csrf_and_isolation() -> None:
         # Execute blocked while MERGE_EXECUTOR_ENABLED=false
         r_exec = client.post(
             f"/api/repos/42/merge-executions/{ex['execId']}/execute",
-            headers=headers,
+            headers=headers2,
         )
         assert r_exec.status_code == 403
         assert r_exec.json()["detail"] == "merge_executor_disabled"
@@ -298,6 +328,7 @@ def test_full_lifecycle_via_worker_no_auto_merge_and_idempotent_retry() -> None:
         actor="bob",
         merge_executor_enabled=True,
         gh_write_factory=lambda _r, _i: gh,
+        permission_preflight=lambda _i: {"contents:write": True, "pull_requests:write": True},
     )
     assert len(gh.prs) == 1
     assert len(gh.commits) == 1
@@ -382,6 +413,7 @@ def test_security_rejections_prohibited_paths_stale_expired_modified_permissions
             actor="bob",
             merge_executor_enabled=True,
             gh_write_factory=lambda _r, _i: gh_moved,
+            permission_preflight=lambda _i: {"contents:write": True, "pull_requests:write": True},
         )
     assert get_execution_record(store, "42", p_sha["execId"])["status"] == "stale"  # type: ignore[index]
 
@@ -427,6 +459,7 @@ def test_security_rejections_prohibited_paths_stale_expired_modified_permissions
             actor="bob",
             merge_executor_enabled=True,
             gh_write_factory=lambda _r, _i: _FakeGitHubWriteClient(),
+            permission_preflight=lambda _i: {"contents:write": True, "pull_requests:write": True},
         )
 
     # 7. Cancel & illegal state transition rejected

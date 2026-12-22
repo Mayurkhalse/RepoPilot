@@ -44,7 +44,7 @@ INTELLIGENCE_JOB_TYPES = frozenset(
     }
 )
 
-RepoSourceFetcher = Callable[[str, str], dict[str, str]]
+RepoSourceFetcher = Callable[[str, str], dict[str, Any]]
 
 
 class NonRetryableJobError(ValueError):
@@ -331,21 +331,31 @@ def _record_scan_status(
     file_count: int = 0,
     node_count: int = 0,
     cycle_count: int = 0,
+    snapshot_meta: dict[str, Any] | None = None,
 ) -> None:
-    store.put_item(
-        {
-            "PK": f"REPO#{repo_id}",
-            "SK": "INTEL#SCAN#LATEST",
-            "sha": sha,
-            "trigger": trigger,
-            "fileCount": file_count,
-            "nodeCount": node_count,
-            "cycleCount": cycle_count,
-            "status": status,
-            "reason": reason,
-            "updated_at": utc_now().isoformat(),
-        }
-    )
+    record: dict[str, Any] = {
+        "PK": f"REPO#{repo_id}",
+        "SK": "INTEL#SCAN#LATEST",
+        "sha": sha,
+        "trigger": trigger,
+        "fileCount": file_count,
+        "nodeCount": node_count,
+        "cycleCount": cycle_count,
+        "status": status,
+        "reason": reason,
+        "updated_at": utc_now().isoformat(),
+    }
+    if snapshot_meta:
+        record["complete"] = bool(snapshot_meta.get("complete", False))
+        record["partial"] = bool(snapshot_meta.get("partial", False))
+        record["treeTruncated"] = bool(snapshot_meta.get("tree_truncated", False))
+        record["maxFilesReached"] = bool(snapshot_meta.get("max_files_reached", False))
+        record["maxBytesReached"] = bool(snapshot_meta.get("max_bytes_reached", False))
+        record["eligibleFiles"] = int(snapshot_meta.get("eligible_files", file_count))
+        record["fetchedFiles"] = int(snapshot_meta.get("fetched_files", file_count))
+        record["skippedFiles"] = int(snapshot_meta.get("skipped_files", 0))
+        record["skipReasons"] = dict(snapshot_meta.get("skip_reasons") or {})
+    store.put_item(record)
 
 
 def run_repository_scan(
@@ -358,6 +368,7 @@ def run_repository_scan(
     trigger: str = "manual",
     job_queue: Any | None = None,
     enqueue_health_job: bool = False,
+    snapshot_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute incremental knowledge-graph, architecture, docs, and language analysis.
 
@@ -427,15 +438,20 @@ def run_repository_scan(
             "updated_at": now_iso,
         }
     )
+    is_partial = bool(snapshot_meta and snapshot_meta.get("partial", False))
+    scan_status = "completed_partial" if is_partial else "completed"
+    scan_reason = "snapshot_partial" if is_partial else ""
     _record_scan_status(
         store,
         repo_id=repo_id,
         sha=sha,
         trigger=trigger,
-        status="completed",
+        status=scan_status,
+        reason=scan_reason,
         file_count=len(normalized_files),
         node_count=int(arch.get("nodeCount", 0)),
         cycle_count=len(arch.get("cycles", [])),
+        snapshot_meta=snapshot_meta,
     )
 
     health: dict[str, Any] | None = None
@@ -518,7 +534,7 @@ def handle_intelligence_job(
             }
 
         try:
-            fetched_files = repo_source_fetcher(repo_id, sha)
+            raw_fetch = repo_source_fetcher(repo_id, sha)
         except Exception as exc:
             _record_scan_status(
                 store,
@@ -539,6 +555,17 @@ def handle_intelligence_job(
             )
             raise
 
+        snapshot_meta: dict[str, Any] | None = None
+        if (
+            isinstance(raw_fetch, dict)
+            and isinstance(raw_fetch.get("files"), dict)
+            and ("partial" in raw_fetch or "complete" in raw_fetch)
+        ):
+            fetched_files = {str(k): str(v) for k, v in raw_fetch["files"].items()}
+            snapshot_meta = raw_fetch
+        else:
+            fetched_files = {str(k): str(v) for k, v in raw_fetch.items()}
+
         if not fetched_files:
             _record_scan_status(
                 store,
@@ -547,6 +574,7 @@ def handle_intelligence_job(
                 trigger=trigger,
                 status="skipped",
                 reason="no_source_files_retrieved",
+                snapshot_meta=snapshot_meta,
             )
             return {
                 "ok": True,
@@ -565,6 +593,7 @@ def handle_intelligence_job(
                 trigger=trigger,
                 job_queue=job_queue,
                 enqueue_health_job=job_queue is not None,
+                snapshot_meta=snapshot_meta,
             )
         except Exception as exc:
             _record_scan_status(

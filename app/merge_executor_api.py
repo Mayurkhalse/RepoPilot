@@ -125,6 +125,10 @@ def approve_merge_execution(
 ) -> dict[str, Any]:
     """Explicitly approve a proposal bound to its SHA-256 digest (does NOT execute)."""
     session, _ = require_repo_access(request, repo_id, min_role="write")
+    settings = getattr(request.app.state, "settings", None)
+    require_distinct = bool(getattr(settings, "merge_executor_require_distinct_approver", True))
+    settings = getattr(request.app.state, "settings", None)
+    require_distinct = bool(getattr(settings, "merge_executor_require_distinct_approver", True))
     try:
         updated = approve_execution_proposal(
             request.app.state.store,
@@ -133,6 +137,7 @@ def approve_merge_execution(
             approver=session.github_login,
             proposal_digest=body.proposal_digest,
             note=body.note,
+            require_distinct_approver=require_distinct,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="execution_not_found") from exc

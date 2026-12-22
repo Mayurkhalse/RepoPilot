@@ -78,6 +78,10 @@ class AppSettings(BaseSettings):
     sandbox_execution_enabled: bool = Field(default=False, alias="SANDBOX_EXECUTION_ENABLED")
     # MergeExecutor PR-creation gate (default False — never enables automatic merging)
     merge_executor_enabled: bool = Field(default=False, alias="MERGE_EXECUTOR_ENABLED")
+    # Require proposal approver != proposal creator (dual-control, default True)
+    merge_executor_require_distinct_approver: bool = Field(
+        default=True, alias="MERGE_EXECUTOR_REQUIRE_DISTINCT_APPROVER"
+    )
 
     def missing_production_vars(self) -> list[str]:
         """Return names of missing required environment variables in production."""

@@ -277,6 +277,10 @@ def build_default_processor(
             verify_repo_installation_binding(store, repo_id, inst_id)
             gh_read = _make_client(inst_id, {"metadata": "read", "contents": "read"})
             try:
+                if hasattr(gh_read, "get_repo_source_snapshot_with_meta"):
+                    return dict(
+                        gh_read.get_repo_source_snapshot_with_meta(full_name, sha or "HEAD")
+                    )
                 return gh_read.get_repo_source_snapshot(full_name, sha or "HEAD")
             finally:
                 gh_read.close()
@@ -292,6 +296,42 @@ def build_default_processor(
                     {"metadata": "read", "contents": "write", "pull_requests": "write"},
                 )
 
+            def _permission_preflight(inst_id: int) -> dict[str, bool]:
+                """ME-H1: Check live installation permissions before any write token use."""
+                if token_provider is not None and hasattr(token_provider, "get_permissions"):
+                    raw_perms = token_provider.get_permissions(inst_id)
+                    if not isinstance(raw_perms, dict):
+                        return {}
+                    return {
+                        "contents:write": raw_perms.get("contents") == "write",
+                        "pull_requests:write": raw_perms.get("pull_requests") == "write",
+                    }
+                if not github_app_id or not github_app_private_key:
+                    return {}
+                import httpx
+
+                from core.github_client import create_github_app_jwt
+
+                app_jwt = create_github_app_jwt(github_app_id, github_app_private_key)
+                with httpx.Client(timeout=10.0) as client:
+                    resp = client.get(
+                        f"https://api.github.com/app/installations/{inst_id}",
+                        headers={
+                            "Authorization": f"Bearer {app_jwt}",
+                            "Accept": "application/vnd.github+json",
+                        },
+                    )
+                if resp.status_code != 200:
+                    return {}
+                data = resp.json()
+                raw_perms = data.get("permissions") if isinstance(data, dict) else {}
+                if not isinstance(raw_perms, dict):
+                    return {}
+                return {
+                    "contents:write": raw_perms.get("contents") == "write",
+                    "pull_requests:write": raw_perms.get("pull_requests") == "write",
+                }
+
             execute_merge_proposal(
                 store=store,
                 repo_id=str(envelope.get("repo_id") or ""),
@@ -301,7 +341,9 @@ def build_default_processor(
                 gh_write_factory=_gh_exec_write_factory
                 if (token_provider is not None or (github_app_id and github_app_private_key))
                 else None,
+                permission_preflight=_permission_preflight,
                 notification_service=notification_service,
+                is_final_attempt=job.attempts >= job.max_attempts,
             )
             return
 

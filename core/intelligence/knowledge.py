@@ -255,9 +255,9 @@ class RepoKnowledgeGraph:
                     "totalCoupling": in_deg[n.node_id] + out_deg[n.node_id],
                 }
                 for n in file_nodes
+                if in_deg[n.node_id] + out_deg[n.node_id] > 0
             ),
-            key=lambda x: int(str(x["totalCoupling"])),
-            reverse=True,
+            key=lambda x: (-int(str(x["totalCoupling"])), str(x["path"])),
         )[:10]
         return {
             "repoId": self.repo_id,

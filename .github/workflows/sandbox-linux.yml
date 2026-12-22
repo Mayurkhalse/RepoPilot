@@ -1,0 +1,34 @@
+name: sandbox-linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [free-deployment]
+    paths:
+      - "core/intelligence/sandbox.py"
+      - "tests/security/test_linux_sandbox_kernel.py"
+      - ".github/workflows/sandbox-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-sandbox-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install dependencies and Bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          pip install -e ".[dev,free]"
+      - name: Report host kernel, Bubblewrap, and cgroup v2 delegation status
+        run: |
+          uname -a
+          bwrap --version || true
+          python -c "import json; from core.intelligence.sandbox import probe_os_sandbox; print(json.dumps(probe_os_sandbox(require_aggregate_limits=True), indent=2))"
+      - name: Run Linux sandbox kernel tests (explicitly reports skipped if runner lacks delegation)
+        run: pytest tests/security/test_linux_sandbox_kernel.py -rs -v
