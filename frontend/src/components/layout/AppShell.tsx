@@ -28,6 +28,7 @@ const NAV_ITEMS = [
   { href: "/issues", label: "Issues", icon: CircleDot },
   { href: "/pull-requests", label: "Pull requests", icon: GitPullRequest },
   { href: "/activity", label: "Activity", icon: Activity },
+  { href: "/intelligence", label: "Intelligence", icon: ShieldCheck },
   { href: "/quarantine", label: "Quarantine", icon: ShieldAlert },
   { href: "/policies", label: "Policies", icon: ShieldCheck },
   { href: "/settings", label: "Settings", icon: Settings },

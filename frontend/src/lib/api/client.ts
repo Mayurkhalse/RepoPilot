@@ -395,4 +395,111 @@ export const repoPilotApi = {
       body: JSON.stringify(prefs),
     });
   },
+
+  async getArchitecture(repoId: string): Promise<{
+    architecture: {
+      nodeCount: number;
+      fileCount: number;
+      edgeCount: number;
+      cycles: string[][];
+      hotspots: Array<{ path: string; inDegree: number; outDegree: number; totalCoupling: number }>;
+    };
+    updatedAt: string | null;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/architecture`);
+  },
+
+  async getDocsIntelligence(repoId: string): Promise<{
+    docs: {
+      filesScanned: number;
+      totalPublicSymbols: number;
+      documentedSymbols: number;
+      documentationCoverageRatio: number | null;
+      formula: string;
+      findings: Array<{ path: string; line: number; symbol: string; kind: string; suggestion: string }>;
+    };
+    updatedAt: string | null;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/docs`);
+  },
+
+  async getRepoHealth(repoId: string): Promise<{
+    latest: {
+      createdAt?: string;
+      summary: string;
+      warnings: string[];
+      metrics: Record<string, number | null>;
+      formulas: Record<string, string>;
+    } | null;
+    history: Array<{ createdAt?: string; summary: string }>;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/health`);
+  },
+
+  async getContributors(repoId: string): Promise<{
+    note: string;
+    collaborators: Array<{
+      login: string;
+      prsAuthored: number;
+      approvalsRecorded: number;
+      issuesAuthored: number;
+    }>;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/contributors`);
+  },
+
+  async getLanguages(repoId: string): Promise<{
+    detected: string[];
+    adapters: Array<{ language: string; extensions: string[]; checks: string[] }>;
+    forges: Record<string, { status: string; liveVerified: boolean; auth: string }>;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/languages`);
+  },
+
+  async listSandboxRuns(repoId: string): Promise<{
+    runs: Array<{
+      id: string;
+      language: string;
+      command: string;
+      status: string;
+      durationMs: number;
+      outputExcerpt: string;
+      created_at: string;
+    }>;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/sandbox-runs`);
+  },
+
+  async listGeneratedTests(repoId: string): Promise<{
+    tests: Array<{
+      id: string;
+      filePath: string;
+      status: string;
+      rationale: string;
+      created_at: string;
+    }>;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/generated-tests`);
+  },
+
+  async listPostMerge(repoId: string): Promise<{
+    events: Array<{
+      prNumber: number;
+      mergeSha: string;
+      correlationNote: string;
+      requiresHumanApproval: boolean;
+      status: string;
+      title: string;
+    }>;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/post-merge`);
+  },
+
+  async listFeedback(repoId: string): Promise<{
+    totalSignals: number;
+    bySignalKind: Record<string, number>;
+    policyMutationMode: string;
+  }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/feedback`);
+  },
 };
