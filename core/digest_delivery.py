@@ -388,7 +388,14 @@ def deliver_digest_github_issue(
             "attempts": int(short_circuit.get("attempts") or 0),
             "idempotentHit": True,
         }
-    assert lease_token is not None
+    if lease_token is None:
+        return {
+            "status": "in_progress",
+            "issueUrl": None,
+            "error": "lease_unavailable",
+            "attempts": attempts,
+            "idempotentHit": True,
+        }
 
     marker = _digest_marker(repo_id, session_id)
     body_with_marker = f"{markdown_body[:59_500]}\n\n{marker}"
@@ -542,7 +549,13 @@ def deliver_digest_email(
             error=short_circuit.get("error"),
             retryable=st == "retryable_failed",
         )
-    assert lease_token is not None
+    if lease_token is None:
+        return EmailDeliveryResult(
+            sent=False,
+            status="in_progress",
+            provider=email_provider.provider_name,
+            error="lease_unavailable",
+        )
 
     try:
         result = email_provider.send_email(

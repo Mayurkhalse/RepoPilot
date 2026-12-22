@@ -271,9 +271,14 @@ class NotificationService:
         )
         if not claimed:
             return "duplicate_skipped"
-        assert self._email_provider is not None
+        provider = self._email_provider
+        if provider is None:
+            self._store.mark_delivery(
+                email_dedup, status="permanent_failed", error="email_provider_unavailable"
+            )
+            return "permanent_failed"
         try:
-            res = self._email_provider.send_email(
+            res = provider.send_email(
                 to_address=self._email_to,
                 subject=f"[RepoPilot] {title}",
                 text_body=f"{title}\n\nRepository: {repo_id}\nEvent: {event_kind}\n\n{summary}",
