@@ -236,9 +236,11 @@ class PostgresJobQueue:
         worker_id: str,
         error: str,
         base_backoff_seconds: int = 10,
+        force_dlq: bool = False,
     ) -> str | None:
         """Retry with exponential backoff or move to `dead` (DLQ) if attempts exhausted.
 
+        When `force_dlq=True`, permanent non-retryable errors move directly to `dead`.
         Returns the resulting status (`'pending'` or `'dead'`), or `None` if worker lost ownership.
         """
         safe_error = (error or "")[:500]
@@ -248,11 +250,11 @@ class PostgresJobQueue:
                     """
                     UPDATE jobs
                     SET status = CASE
-                          WHEN attempts >= max_attempts THEN 'dead'
+                          WHEN %s OR attempts >= max_attempts THEN 'dead'
                           ELSE 'pending'
                         END,
                         run_after = CASE
-                          WHEN attempts >= max_attempts THEN run_after
+                          WHEN %s OR attempts >= max_attempts THEN run_after
                           ELSE NOW() + make_interval(
                             secs => LEAST(3600, %s * POWER(2, GREATEST(0, attempts - 1)))
                           )
@@ -264,7 +266,14 @@ class PostgresJobQueue:
                     WHERE id = %s AND status = 'running' AND locked_by = %s
                     RETURNING status
                     """,
-                    (max(1, int(base_backoff_seconds)), safe_error, job_id, worker_id),
+                    (
+                        force_dlq,
+                        force_dlq,
+                        max(1, int(base_backoff_seconds)),
+                        safe_error,
+                        job_id,
+                        worker_id,
+                    ),
                 )
                 row = cur.fetchone()
                 conn.commit()
@@ -360,6 +369,7 @@ class PostgresJobQueue:
         repo_id: str,
         *,
         status: str = "",
+        group_key_contains: str = "",
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -368,45 +378,37 @@ class PostgresJobQueue:
         bounded_limit = max(1, min(200, int(limit)))
         bounded_offset = max(0, int(offset))
         valid_status = status if status in {"pending", "running", "done", "dead"} else ""
+        clauses = ["group_key LIKE %s ESCAPE '\\'"]
+        params: list[Any] = [prefix]
+        if valid_status:
+            clauses.append("status = %s")
+            params.append(valid_status)
+        if group_key_contains:
+            escaped_mid = (
+                str(group_key_contains)
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            clauses.append("group_key LIKE %s ESCAPE '\\'")
+            params.append(f"%{escaped_mid}%")
+        where_sql = " AND ".join(clauses)
         try:
             with self._pool.connection() as conn, conn.cursor() as cur:
-                if valid_status:
-                    cur.execute(
-                        "SELECT COUNT(*) FROM jobs "
-                        "WHERE group_key LIKE %s ESCAPE '\\' AND status = %s",
-                        (prefix, valid_status),
-                    )
-                    total = int((cur.fetchone() or (0,))[0])
-                    cur.execute(
-                        """
-                        SELECT id, group_key, status, attempts, max_attempts,
-                               last_error, created_at, updated_at,
-                               payload->>'event_name'
-                        FROM jobs
-                        WHERE group_key LIKE %s ESCAPE '\\' AND status = %s
-                        ORDER BY created_at DESC, id DESC
-                        LIMIT %s OFFSET %s
-                        """,
-                        (prefix, valid_status, bounded_limit, bounded_offset),
-                    )
-                else:
-                    cur.execute(
-                        "SELECT COUNT(*) FROM jobs WHERE group_key LIKE %s ESCAPE '\\'",
-                        (prefix,),
-                    )
-                    total = int((cur.fetchone() or (0,))[0])
-                    cur.execute(
-                        """
-                        SELECT id, group_key, status, attempts, max_attempts,
-                               last_error, created_at, updated_at,
-                               payload->>'event_name'
-                        FROM jobs
-                        WHERE group_key LIKE %s ESCAPE '\\'
-                        ORDER BY created_at DESC, id DESC
-                        LIMIT %s OFFSET %s
-                        """,
-                        (prefix, bounded_limit, bounded_offset),
-                    )
+                cur.execute(f"SELECT COUNT(*) FROM jobs WHERE {where_sql}", tuple(params))  # noqa: S608
+                total = int((cur.fetchone() or (0,))[0])
+                cur.execute(
+                    f"""
+                    SELECT id, group_key, status, attempts, max_attempts,
+                           last_error, created_at, updated_at,
+                           payload->>'event_name'
+                    FROM jobs
+                    WHERE {where_sql}
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s OFFSET %s
+                    """,  # noqa: S608
+                    (*params, bounded_limit, bounded_offset),
+                )
                 rows = cur.fetchall()
             items = [
                 {

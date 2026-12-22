@@ -1,17 +1,28 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRepoPilot } from "@/hooks/useRepoPilot";
 import { repoPilotApi } from "@/lib/api/client";
 import { Badge, Card, CardHeader, EmptyState, Skeleton } from "@/components/ui/primitives";
+import { MergeExecutorPanel } from "@/components/intelligence/MergeExecutorPanel";
 
-type TabKey = "architecture" | "health" | "sandbox" | "postmerge";
+type TabKey = "architecture" | "health" | "sandbox" | "postmerge" | "mergeexec";
+
+const PAGE_SIZE = 10;
+const MAX_POLL_TICKS = 12;
 
 export default function IntelligencePage() {
   const { selectedRepo, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [tab, setTab] = useState<TabKey>("architecture");
   const [loading, setLoading] = useState(!mockMode);
   const [error, setError] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [submittingScan, setSubmittingScan] = useState(false);
+
+  // L-2: Independent pagination offsets for sandbox runs, generated tests, and post-merge events.
+  const [sandboxOffset, setSandboxOffset] = useState(0);
+  const [genTestsOffset, setGenTestsOffset] = useState(0);
+  const [postMergeOffset, setPostMergeOffset] = useState(0);
 
   const [arch, setArch] = useState<{
     nodeCount: number;
@@ -49,59 +60,162 @@ export default function IntelligencePage() {
   const [sandboxRuns, setSandboxRuns] = useState<
     Array<{ id: string; language: string; command: string; status: string; durationMs: number }>
   >([]);
+  const [sandboxTotal, setSandboxTotal] = useState(0);
   const [genTests, setGenTests] = useState<
-    Array<{ id: string; filePath: string; status: string; rationale: string }>
+    Array<{
+      id: string;
+      filePath: string;
+      status: string;
+      rationale: string;
+      syntaxValidatedOnly?: boolean;
+    }>
   >([]);
+  const [genTestsTotal, setGenTestsTotal] = useState(0);
   const [postMerge, setPostMerge] = useState<
     Array<{ prNumber: number; title: string; correlationNote: string; status: string }>
   >([]);
+  const [postMergeTotal, setPostMergeTotal] = useState(0);
   const [feedback, setFeedback] = useState<{
     totalSignals: number;
     bySignalKind: Record<string, number>;
     policyMutationMode: string;
   } | null>(null);
+  const [intelJobs, setIntelJobs] = useState<
+    Array<{
+      id: number;
+      status: string;
+      eventName: string;
+      attempts: number;
+      maxAttempts: number;
+      lastError: string | null;
+      updatedAt: string;
+    }>
+  >([]);
+  const [latestScan, setLatestScan] = useState<{
+    sha?: string;
+    trigger?: string;
+    fileCount?: number;
+    nodeCount?: number;
+    cycleCount?: number;
+    status?: string;
+    reason?: string;
+    updated_at?: string;
+  } | null>(null);
+
+  const pollTicksRef = useRef(0);
+  // L-1: Monotonic request generation prevents stale responses from overwriting newer repo state.
+  const requestGenRef = useRef(0);
+
+  // Reset pagination when repository changes.
+  useEffect(() => {
+    setSandboxOffset(0);
+    setGenTestsOffset(0);
+    setPostMergeOffset(0);
+    setActionMessage(null);
+  }, [selectedRepo.repoId]);
+
+  const loadData = useCallback(async () => {
+    if (mockMode || !selectedRepo.repoId) {
+      setLoading(false);
+      return;
+    }
+    const gen = ++requestGenRef.current;
+    const repoId = selectedRepo.repoId;
+    setError(null);
+    const [a, d, h, c, l, s, g, p, f, j] = await Promise.all([
+      repoPilotApi.getArchitecture(repoId),
+      repoPilotApi.getDocsIntelligence(repoId),
+      repoPilotApi.getRepoHealth(repoId),
+      repoPilotApi.getContributors(repoId),
+      repoPilotApi.getLanguages(repoId),
+      repoPilotApi.listSandboxRuns(repoId, PAGE_SIZE, sandboxOffset),
+      repoPilotApi.listGeneratedTests(repoId, PAGE_SIZE, genTestsOffset),
+      repoPilotApi.listPostMerge(repoId, PAGE_SIZE, postMergeOffset),
+      repoPilotApi.listFeedback(repoId),
+      repoPilotApi.listIntelligenceJobs(repoId, 10, 0),
+    ]);
+    if (gen !== requestGenRef.current) return;
+    setArch(a.architecture);
+    setDocs(d.docs);
+    setHealth(h.latest);
+    setContributors(c);
+    setLangs(l);
+    setSandboxRuns(s.runs);
+    setSandboxTotal(s.total ?? s.runs.length);
+    setGenTests(g.tests);
+    setGenTestsTotal(g.total ?? g.tests.length);
+    setPostMerge(p.events);
+    setPostMergeTotal(p.total ?? p.events.length);
+    setFeedback(f);
+    setIntelJobs(j.jobs);
+    setLatestScan(j.latestScan);
+  }, [mockMode, selectedRepo.repoId, sandboxOffset, genTestsOffset, postMergeOffset]);
 
   useEffect(() => {
     if (mockMode || !selectedRepo.repoId) {
       setLoading(false);
       return;
     }
-    let active = true;
+    const genAtStart = requestGenRef.current + 1;
     setLoading(true);
-    setError(null);
-    Promise.all([
-      repoPilotApi.getArchitecture(selectedRepo.repoId),
-      repoPilotApi.getDocsIntelligence(selectedRepo.repoId),
-      repoPilotApi.getRepoHealth(selectedRepo.repoId),
-      repoPilotApi.getContributors(selectedRepo.repoId),
-      repoPilotApi.getLanguages(selectedRepo.repoId),
-      repoPilotApi.listSandboxRuns(selectedRepo.repoId),
-      repoPilotApi.listGeneratedTests(selectedRepo.repoId),
-      repoPilotApi.listPostMerge(selectedRepo.repoId),
-      repoPilotApi.listFeedback(selectedRepo.repoId),
-    ])
-      .then(([a, d, h, c, l, s, g, p, f]) => {
-        if (!active) return;
-        setArch(a.architecture);
-        setDocs(d.docs);
-        setHealth(h.latest);
-        setContributors(c);
-        setLangs(l);
-        setSandboxRuns(s.runs);
-        setGenTests(g.tests);
-        setPostMerge(p.events);
-        setFeedback(f);
-      })
+    loadData()
       .catch((err: unknown) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load intelligence");
+        if (genAtStart === requestGenRef.current) {
+          setError(err instanceof Error ? err.message : "Failed to load intelligence");
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (genAtStart === requestGenRef.current) setLoading(false);
       });
+  }, [mockMode, selectedRepo.repoId, loadData]);
+
+  const hasActiveJob = intelJobs.some((j) => j.status === "pending" || j.status === "running");
+
+  useEffect(() => {
+    if (mockMode || !selectedRepo.repoId || !hasActiveJob) {
+      pollTicksRef.current = 0;
+      return;
+    }
+    const timer = window.setInterval(() => {
+      pollTicksRef.current += 1;
+      if (pollTicksRef.current > MAX_POLL_TICKS) {
+        window.clearInterval(timer);
+        return;
+      }
+      loadData().catch(() => {
+        /* keep previous state visible on transient poll error */
+      });
+    }, 3000);
     return () => {
-      active = false;
+      window.clearInterval(timer);
     };
-  }, [mockMode, selectedRepo.repoId]);
+  }, [mockMode, selectedRepo.repoId, hasActiveJob, loadData]);
+
+  const handleTriggerScan = async () => {
+    if (!selectedRepo.repoId || submittingScan || hasActiveJob) return;
+    setSubmittingScan(true);
+    setError(null);
+    setActionMessage(null);
+    try {
+      // H-1: Never send client-supplied empty `files: {}`; worker fetches bounded repo source.
+      const res = await repoPilotApi.enqueueIntelligenceJob(
+        selectedRepo.repoId,
+        "repository_scan",
+        { changed_files: [] }
+      );
+      setActionMessage(
+        res.accepted
+          ? `Scan job queued (#${res.jobId}). Status updates automatically.`
+          : `Duplicate scan request skipped (${res.jobId}).`
+      );
+      pollTicksRef.current = 0;
+      await loadData();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to enqueue repository scan");
+    } finally {
+      setSubmittingScan(false);
+    }
+  };
 
   if (mockMode) {
     return (
@@ -129,20 +243,95 @@ export default function IntelligencePage() {
     );
   }
 
+  const scanBadgeTone =
+    latestScan?.status === "completed"
+      ? "open"
+      : latestScan?.status === "failed"
+        ? "danger"
+        : "attention";
+
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-lg font-semibold text-fg">Intelligence</h1>
-        <p className="text-xs text-fg-muted">
-          Evidence-backed architecture, knowledge graph, documentation drift, explainable health, sandbox verification, and recovery proposals for {selectedRepo.fullName}.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold text-fg">Intelligence</h1>
+          <p className="text-xs text-fg-muted">
+            Evidence-backed architecture, knowledge graph, documentation drift, explainable health, sandbox verification, and recovery proposals for {selectedRepo.fullName}.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleTriggerScan}
+          disabled={submittingScan || hasActiveJob || !selectedRepo.repoId}
+          className="rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {submittingScan ? "Queueing…" : hasActiveJob ? "Scan running…" : "Run scan"}
+        </button>
       </div>
+
+      {actionMessage && (
+        <div className="rounded-md border border-border bg-canvas-subtle p-3 text-xs text-fg">
+          {actionMessage}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
           {error}
         </div>
       )}
+
+      <Card>
+        <CardHeader>
+          Intelligence jobs & latest scan{" "}
+          {latestScan?.status ? `· ${latestScan.status}` : ""}
+        </CardHeader>
+        <div className="space-y-2 p-4 text-xs">
+          {latestScan && (
+            <div className="flex flex-wrap items-center gap-2 text-fg-muted">
+              <Badge tone={scanBadgeTone}>{latestScan.status ?? "unknown"}</Badge>
+              <span>
+                <span className="font-mono text-fg">{latestScan.fileCount ?? 0}</span> files,{" "}
+                <span className="font-mono text-fg">{latestScan.cycleCount ?? 0}</span> cycles (
+                {latestScan.trigger ?? "manual"})
+              </span>
+              {latestScan.reason && (
+                <span className="text-attention">Reason: {latestScan.reason}</span>
+              )}
+            </div>
+          )}
+          {intelJobs.length === 0 ? (
+            <p className="text-fg-muted">
+              No queued intelligence jobs yet. Pushes to the default branch, merged PR failures, or
+              the Run scan button enqueue jobs on the durable worker queue.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border-muted">
+              {intelJobs.slice(0, 6).map((j) => (
+                <li key={j.id} className="flex items-center justify-between py-1.5">
+                  <span className="font-mono text-fg">
+                    #{j.id} · {j.eventName || "intelligence"}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {j.lastError && <span className="text-danger">{j.lastError}</span>}
+                    <Badge
+                      tone={
+                        j.status === "done"
+                          ? "open"
+                          : j.status === "dead"
+                            ? "danger"
+                            : "attention"
+                      }
+                    >
+                      {j.status}
+                    </Badge>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Card>
 
       <div className="flex flex-wrap gap-2 border-b border-border pb-2 text-xs">
         {(
@@ -151,6 +340,7 @@ export default function IntelligencePage() {
             ["health", "Docs, Health & Contributors"],
             ["sandbox", "Sandbox, Tests & Languages"],
             ["postmerge", "Post-Merge & Feedback"],
+            ["mergeexec", "MergeExecutor"],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -202,7 +392,7 @@ export default function IntelligencePage() {
             <CardHeader>Coupling hotspots</CardHeader>
             {(arch?.hotspots.length ?? 0) === 0 ? (
               <p className="p-4 text-xs text-fg-muted">
-                No architecture scan recorded yet. Trigger POST /intelligence/scan to index files.
+                No architecture scan recorded yet. Click Run scan or push to the default branch.
               </p>
             ) : (
               <ul className="divide-y divide-border-muted text-xs">
@@ -264,13 +454,15 @@ export default function IntelligencePage() {
       ) : tab === "sandbox" ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <Card>
-            <CardHeader>Sandbox runs ({sandboxRuns.length}) & generated tests ({genTests.length})</CardHeader>
+            <CardHeader>
+              Sandbox runs ({sandboxTotal}) & generated tests ({genTestsTotal})
+            </CardHeader>
             <div className="space-y-2 p-4 text-xs">
               {sandboxRuns.length === 0 ? (
                 <p className="text-fg-muted">No sandbox runs recorded yet.</p>
               ) : (
                 <ul className="space-y-1">
-                  {sandboxRuns.slice(0, 6).map((r) => (
+                  {sandboxRuns.map((r) => (
                     <li key={r.id} className="flex justify-between font-mono text-fg-muted">
                       <span>
                         {r.language} · {r.command}
@@ -282,14 +474,59 @@ export default function IntelligencePage() {
                   ))}
                 </ul>
               )}
+              {sandboxTotal > PAGE_SIZE && (
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={sandboxOffset === 0}
+                    onClick={() => setSandboxOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                    className="rounded border border-border px-2 py-1 disabled:opacity-50"
+                  >
+                    Prev runs
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sandboxOffset + PAGE_SIZE >= sandboxTotal}
+                    onClick={() => setSandboxOffset((o) => o + PAGE_SIZE)}
+                    className="rounded border border-border px-2 py-1 disabled:opacity-50"
+                  >
+                    Next runs
+                  </button>
+                </div>
+              )}
               {genTests.length > 0 && (
-                <ul className="border-t border-border-muted pt-2 space-y-1">
-                  {genTests.slice(0, 5).map((t) => (
-                    <li key={t.id} className="text-fg-muted">
-                      <code className="font-mono">{t.filePath}</code> · {t.status}
+                <ul className="space-y-1 border-t border-border-muted pt-2">
+                  {genTests.map((t) => (
+                    <li key={t.id} className="flex flex-wrap items-center gap-2 text-fg-muted">
+                      <code className="font-mono">{t.filePath}</code>
+                      <Badge tone="neutral">
+                        {t.syntaxValidatedOnly !== false
+                          ? "Syntax valid only (not executed)"
+                          : t.status}
+                      </Badge>
                     </li>
                   ))}
                 </ul>
+              )}
+              {genTestsTotal > PAGE_SIZE && (
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={genTestsOffset === 0}
+                    onClick={() => setGenTestsOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                    className="rounded border border-border px-2 py-1 disabled:opacity-50"
+                  >
+                    Prev tests
+                  </button>
+                  <button
+                    type="button"
+                    disabled={genTestsOffset + PAGE_SIZE >= genTestsTotal}
+                    onClick={() => setGenTestsOffset((o) => o + PAGE_SIZE)}
+                    className="rounded border border-border px-2 py-1 disabled:opacity-50"
+                  >
+                    Next tests
+                  </button>
+                </div>
               )}
             </div>
           </Card>
@@ -307,7 +544,7 @@ export default function IntelligencePage() {
                   </li>
                 ))}
               </ul>
-              <ul className="border-t border-border-muted pt-2 space-y-1">
+              <ul className="space-y-1 border-t border-border-muted pt-2">
                 {Object.entries(langs?.forges ?? {}).map(([name, info]) => (
                   <li key={name} className="flex justify-between">
                     <span className="text-fg">{name}</span>
@@ -318,10 +555,12 @@ export default function IntelligencePage() {
             </div>
           </Card>
         </div>
+      ) : tab === "mergeexec" ? (
+        <MergeExecutorPanel repoId={selectedRepo.repoId} />
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <Card>
-            <CardHeader>Post-merge recovery proposals ({postMerge.length})</CardHeader>
+            <CardHeader>Post-merge recovery proposals ({postMergeTotal})</CardHeader>
             <div className="space-y-2 p-4 text-xs">
               {postMerge.length === 0 ? (
                 <p className="text-fg-muted">No post-merge failure correlations recorded.</p>
@@ -331,10 +570,32 @@ export default function IntelligencePage() {
                     <li key={`${ev.prNumber}-${idx}`} className="border-b border-border-muted pb-2">
                       <p className="font-semibold text-fg">{ev.title}</p>
                       <p className="text-fg-muted">{ev.correlationNote}</p>
-                      <Badge tone="attention">human approval required · no auto-merge</Badge>
+                      <Badge tone="attention">
+                        Advisory proposal — human approval required
+                      </Badge>
                     </li>
                   ))}
                 </ul>
+              )}
+              {postMergeTotal > PAGE_SIZE && (
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={postMergeOffset === 0}
+                    onClick={() => setPostMergeOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                    className="rounded border border-border px-2 py-1 disabled:opacity-50"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={postMergeOffset + PAGE_SIZE >= postMergeTotal}
+                    onClick={() => setPostMergeOffset((o) => o + PAGE_SIZE)}
+                    className="rounded border border-border px-2 py-1 disabled:opacity-50"
+                  >
+                    Next
+                  </button>
+                </div>
               )}
             </div>
           </Card>

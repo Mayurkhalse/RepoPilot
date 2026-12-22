@@ -456,7 +456,65 @@ export const repoPilotApi = {
     return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/languages`);
   },
 
-  async listSandboxRuns(repoId: string): Promise<{
+  async listIntelligenceJobs(
+    repoId: string,
+    limit = 20,
+    offset = 0
+  ): Promise<{
+    jobs: Array<{
+      id: number;
+      groupKey: string;
+      status: string;
+      attempts: number;
+      maxAttempts: number;
+      lastError: string | null;
+      createdAt: string;
+      updatedAt: string;
+      eventName: string;
+    }>;
+    total: number;
+    limit: number;
+    offset: number;
+    latestScan: {
+      sha?: string;
+      trigger?: string;
+      fileCount?: number;
+      nodeCount?: number;
+      cycleCount?: number;
+      status?: string;
+      reason?: string;
+      updated_at?: string;
+    } | null;
+  }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/intelligence/jobs?limit=${limit}&offset=${offset}`
+    );
+  },
+
+  async enqueueIntelligenceJob(
+    repoId: string,
+    jobType:
+      | "repository_scan"
+      | "post_merge_evaluation"
+      | "generated_test_proposal"
+      | "repository_health_update",
+    payload: Record<string, unknown> = {},
+    dedupKey = ""
+  ): Promise<{ ok: boolean; accepted: boolean; jobId: string; jobType: string }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/intelligence/jobs/${encodeURIComponent(jobType)}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ payload, dedup_key: dedupKey }),
+      }
+    );
+  },
+
+  async listSandboxRuns(
+    repoId: string,
+    limit = 10,
+    offset = 0
+  ): Promise<{
     runs: Array<{
       id: string;
       language: string;
@@ -466,23 +524,42 @@ export const repoPilotApi = {
       outputExcerpt: string;
       created_at: string;
     }>;
+    total?: number;
+    limit?: number;
+    offset?: number;
   }> {
-    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/sandbox-runs`);
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/intelligence/sandbox-runs?limit=${limit}&offset=${offset}`
+    );
   },
 
-  async listGeneratedTests(repoId: string): Promise<{
+  async listGeneratedTests(
+    repoId: string,
+    limit = 10,
+    offset = 0
+  ): Promise<{
     tests: Array<{
       id: string;
       filePath: string;
       status: string;
       rationale: string;
+      syntaxValidatedOnly?: boolean;
       created_at: string;
     }>;
+    total?: number;
+    limit?: number;
+    offset?: number;
   }> {
-    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/generated-tests`);
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/intelligence/generated-tests?limit=${limit}&offset=${offset}`
+    );
   },
 
-  async listPostMerge(repoId: string): Promise<{
+  async listPostMerge(
+    repoId: string,
+    limit = 10,
+    offset = 0
+  ): Promise<{
     events: Array<{
       prNumber: number;
       mergeSha: string;
@@ -491,8 +568,13 @@ export const repoPilotApi = {
       status: string;
       title: string;
     }>;
+    total?: number;
+    limit?: number;
+    offset?: number;
   }> {
-    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/post-merge`);
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/intelligence/post-merge?limit=${limit}&offset=${offset}`
+    );
   },
 
   async listFeedback(repoId: string): Promise<{
@@ -501,5 +583,88 @@ export const repoPilotApi = {
     policyMutationMode: string;
   }> {
     return requestJson(`/api/repos/${encodeURIComponent(repoId)}/intelligence/feedback`);
+  },
+
+  async listMergeExecutions(
+    repoId: string,
+    limit = 20,
+    offset = 0
+  ): Promise<{
+    executions: Array<{
+      execId: string;
+      repoId: string;
+      title: string;
+      summary: string;
+      baseBranch: string;
+      expectedBaseSha: string;
+      executionBranch: string;
+      changedFiles: string[];
+      proposalDigest: string;
+      status: string;
+      autoMergeAllowed: boolean;
+      createdBy: string;
+      approval: {
+        approvedBy: string;
+        approvedAt: string;
+        proposalDigest: string;
+      } | null;
+      validation: { mode: string; codeExecuted: boolean } | null;
+      pullRequestNumber: number | null;
+      pullRequestUrl: string | null;
+      failureReason: string | null;
+      auditLog: Array<{ seq: number; from: string | null; to: string; actor: string; at: string }>;
+      created_at: string;
+    }>;
+    total: number;
+    enabled: boolean;
+    autoMergeAllowed: boolean;
+  }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/merge-executions?limit=${limit}&offset=${offset}`
+    );
+  },
+
+  async approveMergeExecution(
+    repoId: string,
+    execId: string,
+    proposalDigest: string,
+    note = ""
+  ): Promise<{ ok: boolean }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/merge-executions/${encodeURIComponent(execId)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ proposal_digest: proposalDigest, note }),
+      }
+    );
+  },
+
+  async rejectMergeExecution(
+    repoId: string,
+    execId: string,
+    reason = ""
+  ): Promise<{ ok: boolean }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/merge-executions/${encodeURIComponent(execId)}/reject`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    );
+  },
+
+  async executeMergeExecution(repoId: string, execId: string): Promise<{ ok: boolean }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/merge-executions/${encodeURIComponent(execId)}/execute`,
+      { method: "POST" }
+    );
+  },
+
+  async cancelMergeExecution(
+    repoId: string,
+    execId: string,
+    reason = ""
+  ): Promise<{ ok: boolean }> {
+    return requestJson(
+      `/api/repos/${encodeURIComponent(repoId)}/merge-executions/${encodeURIComponent(execId)}/cancel`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    );
   },
 };

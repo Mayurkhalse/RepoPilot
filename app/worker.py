@@ -79,12 +79,22 @@ class DurableJobWorker:
         try:
             self._processor(job)
         except Exception as exc:  # noqa: BLE001 - retry with backoff / DLQ on poison message
+            from core.intelligence.jobs import NonRetryableJobError
+
             self.last_error = f"{type(exc).__name__}"
-            status = self._queue.fail_or_dlq(
-                job_id=job.id,
-                worker_id=self._worker_id,
-                error=type(exc).__name__,
-            )
+            if isinstance(exc, NonRetryableJobError):
+                status = self._queue.fail_or_dlq(
+                    job_id=job.id,
+                    worker_id=self._worker_id,
+                    error=type(exc).__name__,
+                    force_dlq=True,
+                )
+            else:
+                status = self._queue.fail_or_dlq(
+                    job_id=job.id,
+                    worker_id=self._worker_id,
+                    error=type(exc).__name__,
+                )
             log_event(
                 _logger,
                 40,
@@ -161,6 +171,10 @@ def build_default_processor(
     github_app_private_key: str,
     token_provider: Any | None = None,
     bot_login: str = "",
+    job_queue: Any | None = None,
+    notification_service: Any | None = None,
+    sandbox_execution_enabled: bool = False,
+    merge_executor_enabled: bool = False,
 ) -> JobProcessor:
     """Build in-process event processor reusing RepoPilot's domain services.
 
@@ -248,6 +262,69 @@ def build_default_processor(
 
     def _process(job: JobRecord) -> None:
         envelope = dict(job.payload)
+
+        def _repo_source_fetcher(repo_id: str, sha: str) -> dict[str, str]:
+            """L-3: Verify server-side installation binding before minting read-only token."""
+            from core.ddb import repo_meta_key
+
+            binding = store.get_item(*repo_meta_key(repo_id), consistent_read=True)
+            if not isinstance(binding, dict):
+                raise AuthorizationError(f"missing_installation_binding:{repo_id}")
+            inst_id = int(binding.get("installation_id") or 0)
+            full_name = str(binding.get("full_name") or "")
+            if inst_id <= 0 or not full_name:
+                raise AuthorizationError(f"incomplete_installation_binding:{repo_id}")
+            verify_repo_installation_binding(store, repo_id, inst_id)
+            gh_read = _make_client(inst_id, {"metadata": "read", "contents": "read"})
+            try:
+                return gh_read.get_repo_source_snapshot(full_name, sha or "HEAD")
+            finally:
+                gh_read.close()
+
+        job_type = str(envelope.get("job_type") or "")
+        if job_type == "merge_execution":
+            from core.merge_executor import execute_merge_proposal
+
+            def _gh_exec_write_factory(rid: str, inst_id: int) -> Any:
+                verify_repo_installation_binding(store, rid, inst_id)
+                return _make_client(
+                    inst_id,
+                    {"metadata": "read", "contents": "write", "pull_requests": "write"},
+                )
+
+            execute_merge_proposal(
+                store=store,
+                repo_id=str(envelope.get("repo_id") or ""),
+                exec_id=str(envelope.get("exec_id") or ""),
+                actor=str(envelope.get("actor") or "worker"),
+                merge_executor_enabled=merge_executor_enabled,
+                gh_write_factory=_gh_exec_write_factory
+                if (token_provider is not None or (github_app_id and github_app_private_key))
+                else None,
+                notification_service=notification_service,
+            )
+            return
+
+        if job_type:
+            from core.intelligence.jobs import INTELLIGENCE_JOB_TYPES, handle_intelligence_job
+
+            if job_type in INTELLIGENCE_JOB_TYPES:
+                fetcher = (
+                    _repo_source_fetcher
+                    if (token_provider is not None or (github_app_id and github_app_private_key))
+                    else None
+                )
+                handle_intelligence_job(
+                    envelope,
+                    store=store,
+                    job_queue=job_queue,
+                    llm_client=llm_client,
+                    notification_service=notification_service,
+                    sandbox_execution_enabled=sandbox_execution_enabled,
+                    repo_source_fetcher=fetcher,
+                )
+                return
+
         repo_id_for_cfg = _extract_repo_id(envelope)
         config = _load_repo_config(repo_id_for_cfg)
         out_guards: list[OutputGuard] = [

@@ -424,6 +424,174 @@ class GitHubRESTClient:
             payload["commit_title"] = commit_title
         return dict(self._request("PUT", f"/repos/{full_name}/pulls/{number}/merge", json=payload))
 
+    def get_repo_source_snapshot(
+        self,
+        full_name: str,
+        ref: str,
+        *,
+        max_files: int = 100,
+        max_file_bytes: int = 100_000,
+        max_total_bytes: int = 1_500_000,
+    ) -> dict[str, str]:
+        """Fetch a strictly bounded, read-only source file snapshot at `ref`.
+
+        Uses GitHub's recursive tree API + contents endpoint. Skips excluded directories,
+        unsupported extensions, oversized blobs, symlinks, and unsafe paths.
+        """
+        allowed_exts = frozenset(
+            {
+                ".py",
+                ".ts",
+                ".tsx",
+                ".js",
+                ".jsx",
+                ".go",
+                ".rs",
+                ".java",
+                ".toml",
+                ".json",
+                ".yaml",
+                ".yml",
+                ".md",
+            }
+        )
+        excluded_dirs = frozenset(
+            {
+                ".git",
+                "node_modules",
+                ".venv",
+                "venv",
+                "__pycache__",
+                "dist",
+                "build",
+                ".next",
+                "target",
+                "vendor",
+            }
+        )
+        tree_resp = self._request("GET", f"/repos/{full_name}/git/trees/{ref}?recursive=1")
+        if not isinstance(tree_resp, dict):
+            return {}
+        entries = tree_resp.get("tree")
+        if not isinstance(entries, list):
+            return {}
+        files: dict[str, str] = {}
+        total_bytes = 0
+        for entry in entries:
+            if len(files) >= max_files or total_bytes >= max_total_bytes:
+                break
+            if not isinstance(entry, dict) or entry.get("type") != "blob":
+                continue
+            path = str(entry.get("path") or "")
+            if not path or path.startswith(("/", "\\")) or "\\" in path or ".." in path.split("/"):
+                continue
+            parts = path.split("/")
+            if any(part in excluded_dirs for part in parts[:-1]):
+                continue
+            lower_name = parts[-1].lower()
+            if not any(lower_name.endswith(ext) for ext in allowed_exts):
+                continue
+            size = int(entry.get("size") or 0)
+            if size <= 0 or size > max_file_bytes:
+                continue
+            blob = self._request("GET", f"/repos/{full_name}/contents/{path}?ref={ref}")
+            if not isinstance(blob, dict) or blob.get("encoding") != "base64":
+                continue
+            raw_b64 = str(blob.get("content") or "")
+            try:
+                raw_bytes = base64.b64decode(raw_b64)
+            except ValueError:
+                continue
+            if len(raw_bytes) > max_file_bytes or total_bytes + len(raw_bytes) > max_total_bytes:
+                continue
+            try:
+                files[path] = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            total_bytes += len(raw_bytes)
+        return files
+
+    def get_branch_sha(self, full_name: str, branch: str) -> str:
+        """Return the current commit SHA at `refs/heads/{branch}`."""
+        resp = self._request("GET", f"/repos/{full_name}/git/ref/heads/{branch}")
+        if not isinstance(resp, dict):
+            raise ExternalServiceError(f"Unexpected branch ref response for {branch}")
+        obj = resp.get("object")
+        if not isinstance(obj, dict) or not obj.get("sha"):
+            raise ExternalServiceError(f"Missing SHA for branch {branch}")
+        return str(obj["sha"])
+
+    def get_file_sha(self, full_name: str, path: str, ref: str) -> str | None:
+        """Return blob SHA for `path` at `ref`, or None if file does not exist (404)."""
+        resp = self._request_response("GET", f"/repos/{full_name}/contents/{path}?ref={ref}")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            raise ExternalServiceError(
+                f"GitHub get_file_sha failed ({resp.status_code}) for {path}"
+            )
+        data = resp.json()
+        if isinstance(data, dict) and data.get("sha"):
+            return str(data["sha"])
+        return None
+
+    def create_branch(self, full_name: str, branch_name: str, base_sha: str) -> dict[str, Any]:
+        """Create a dedicated branch `refs/heads/{branch_name}` pointing at `base_sha`."""
+        return dict(
+            self._request(
+                "POST",
+                f"/repos/{full_name}/git/refs",
+                json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+            )
+        )
+
+    def commit_file_change(
+        self,
+        full_name: str,
+        *,
+        path: str,
+        content: str,
+        message: str,
+        branch: str,
+        sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a single file on `branch` via GitHub Contents API."""
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        body: dict[str, Any] = {"message": message, "content": encoded, "branch": branch}
+        if sha:
+            body["sha"] = sha
+        return dict(self._request("PUT", f"/repos/{full_name}/contents/{path}", json=body))
+
+    def find_open_pr_by_head(self, full_name: str, head_ref: str) -> dict[str, Any] | None:
+        """Find an existing open PR for `head_ref` (`owner:branch`) for idempotent retries."""
+        resp = self._request(
+            "GET",
+            f"/repos/{full_name}/pulls?state=open&head={head_ref}",
+        )
+        if isinstance(resp, list) and resp:
+            first = resp[0]
+            if isinstance(first, dict):
+                return first
+        return None
+
+    def create_pull_request(
+        self,
+        full_name: str,
+        *,
+        title: str,
+        body: str,
+        head: str,
+        base: str,
+    ) -> dict[str, Any]:
+        """Open a pull request from `head` into `base` (never merges automatically)."""
+        return dict(
+            self._request(
+                "POST",
+                f"/repos/{full_name}/pulls",
+                json={"title": title, "body": body, "head": head, "base": base},
+            )
+        )
+
     def close(self) -> None:
         self._client.close()
 

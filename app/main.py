@@ -16,6 +16,7 @@ from app.api import router as api_router
 from app.auth import AuthStore
 from app.container import BackendContainer, build_container
 from app.intelligence_api import router as intelligence_router
+from app.merge_executor_api import router as merge_executor_router
 from app.settings import AppSettings
 from app.worker import DurableJobWorker
 from core.ddb import active_session_key
@@ -150,6 +151,7 @@ def create_app(
         )
     app.include_router(api_router)
     app.include_router(intelligence_router)
+    app.include_router(merge_executor_router)
 
     @app.get("/healthz")
     def healthz(request: Request) -> JSONResponse:
@@ -210,6 +212,41 @@ def create_app(
         if not repo_id and event_name not in {"installation", "installation_repositories"}:
             return JSONResponse(status_code=400, content={"error": "missing_repository_id"})
 
+        # M-1: Persist passive merge correlation metadata regardless of holiday mode so
+        # subsequent CI failures (which bypass session gating) can correlate reliably.
+        if repo_id and event_name == "pull_request" and payload.get("action") == "closed":
+            pr_obj = payload.get("pull_request") or {}
+            merge_sha = str(pr_obj.get("merge_commit_sha") or "")
+            pr_num = int(pr_obj.get("number") or 0)
+            if pr_obj.get("merged") is True and merge_sha and pr_num > 0:
+                try:
+                    from core.models import utc_now
+
+                    head_obj = pr_obj.get("head") or {}
+                    base_obj = pr_obj.get("base") or {}
+                    active_store.put_item(
+                        {
+                            "PK": f"REPO#{repo_id}",
+                            "SK": f"INTEL#MERGE#{merge_sha}",
+                            "repoId": repo_id,
+                            "prNumber": pr_num,
+                            "mergeSha": merge_sha,
+                            "headSha": str(head_obj.get("sha") or ""),
+                            "baseRef": str(base_obj.get("ref") or ""),
+                            "created_at": utc_now().isoformat(),
+                        },
+                        if_not_exists=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - never block webhook intake
+                    log_event(
+                        _logger,
+                        30,
+                        "Failed persisting merge correlation record",
+                        repo_id=repo_id,
+                        pr_number=pr_num,
+                        error=type(exc).__name__,
+                    )
+
         # Queue CI events even without an active session so _handle_ci_event can record
         # passive verification evidence; no autonomous actions run outside an active session.
         ci_evidence_event = event_name in {"check_run", "check_suite", "workflow_run"}
@@ -237,6 +274,68 @@ def create_app(
         )
         if not accepted:
             return JSONResponse(status_code=200, content={"status": "duplicate"})
+
+        # Trigger typed durable intelligence jobs cleanly on the same queue (never block webhook).
+        if repo_id:
+            try:
+                from core.intelligence.jobs import enqueue_intelligence_job
+
+                default_branch = str(repo_obj.get("default_branch") or "main")
+                if event_name == "push":
+                    ref = str(payload.get("ref") or "")
+                    after_sha = str(payload.get("after") or "")
+                    if (
+                        ref == f"refs/heads/{default_branch}"
+                        and after_sha
+                        and after_sha != "0" * 40
+                    ):
+                        enqueue_intelligence_job(
+                            active_queue,
+                            job_type="repository_scan",
+                            repo_id=repo_id,
+                            dedup_key=f"intel#scan#{repo_id}#{after_sha}",
+                            payload={"sha": after_sha, "ref": ref},
+                            trigger="webhook:push",
+                        )
+                elif ci_evidence_event:
+                    ci_obj = (
+                        payload.get("check_run")
+                        or payload.get("check_suite")
+                        or payload.get("workflow_run")
+                        or {}
+                    )
+                    conclusion = str(ci_obj.get("conclusion") or "").lower()
+                    head_sha = str(ci_obj.get("head_sha") or "")
+                    if conclusion in {"failure", "failed", "timed_out"} and head_sha:
+                        merge_row = active_store.get_item(
+                            f"REPO#{repo_id}",
+                            f"INTEL#MERGE#{head_sha}",
+                            consistent_read=True,
+                        )
+                        if merge_row:
+                            enqueue_intelligence_job(
+                                active_queue,
+                                job_type="post_merge_evaluation",
+                                repo_id=repo_id,
+                                dedup_key=f"intel#postmerge#{repo_id}#{head_sha}",
+                                payload={
+                                    "pr_number": int(merge_row.get("prNumber") or 0),
+                                    "merge_sha": head_sha,
+                                    "failure_sha": head_sha,
+                                    "ci_conclusion": conclusion,
+                                },
+                                trigger=f"webhook:{event_name}",
+                            )
+            except Exception as exc:  # noqa: BLE001 - never fail accepted webhook
+                log_event(
+                    _logger,
+                    30,
+                    "Failed enqueueing follow-up intelligence job",
+                    event_name=event_name,
+                    repo_id=repo_id,
+                    error=type(exc).__name__,
+                )
+
         return JSONResponse(status_code=202, content={"status": "accepted", "job_id": job_id})
 
     @app.post("/internal/tick")

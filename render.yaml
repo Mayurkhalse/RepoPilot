@@ -15,8 +15,18 @@ services:
         value: gemini
       - key: REPOPILOT_REQUIRE_EXPLICIT_MERGE_APPROVAL
         value: "true"
+      - key: SANDBOX_EXECUTION_ENABLED
+        value: "false"
+      - key: MERGE_EXECUTOR_ENABLED
+        value: "false"
       - key: WORKER_ENABLED
         value: "true"
+      - key: WORKER_POLL_SECONDS
+        value: "2.0"
+      - key: WORKER_LEASE_SECONDS
+        value: "120"
+      - key: WORKER_MAX_ATTEMPTS
+        value: "5"
       - key: DB_POOL_MIN_SIZE
         value: "1"
       - key: DB_POOL_MAX_SIZE
@@ -45,5 +55,32 @@ services:
         sync: false
       - key: GITHUB_WEBHOOK_SECRET
         sync: false
+      - key: REPOPILOT_BOT_LOGIN
+        sync: false
       - key: INTERNAL_TICK_SECRET
+        sync: false
+      # Optional Dashboard OAuth & Cross-Site Cookie Configuration
+      - key: GITHUB_OAUTH_CLIENT_ID
+        sync: false
+      - key: GITHUB_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_OAUTH_REDIRECT_URI
+        sync: false
+      - key: DASHBOARD_ORIGIN
+        sync: false
+      - key: DASHBOARD_SESSION_TTL_SECONDS
+        value: "86400"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: "none"
+      - key: AUTH_PERMISSION_CACHE_TTL_SECONDS
+        value: "300"
+      # Feature-gated GitHub App User-to-Server Auth (TOKEN_ENCRYPTION_KEY required when true)
+      - key: GITHUB_APP_USER_AUTH_ENABLED
+        value: "false"
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false
+      # Optional HTTPS webhook notification target (empty disables delivery)
+      - key: NOTIFICATION_WEBHOOK_URL
         sync: false

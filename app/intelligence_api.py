@@ -10,16 +10,20 @@ from pydantic import BaseModel, Field
 
 from app.auth import require_repo_access
 from core.ids import new_ulid
-from core.intelligence.docs_intel import analyze_docs
 from core.intelligence.feedback import summarize_feedback
-from core.intelligence.health import compute_health_metrics, summarize_contributors
-from core.intelligence.knowledge import RepoKnowledgeGraph
+from core.intelligence.health import summarize_contributors
+from core.intelligence.jobs import (
+    INTELLIGENCE_JOB_TYPES,
+    NonRetryableJobError,
+    enqueue_intelligence_job,
+    run_repository_scan,
+    validate_intelligence_job_payload,
+)
 from core.intelligence.post_merge import correlate_post_merge_failure
 from core.intelligence.sandbox import (
     LANGUAGE_ADAPTERS,
     SUPPORTED_FORGES,
     SandboxRunner,
-    detect_languages,
 )
 from core.intelligence.test_gen import generate_test_proposal
 from core.models import utc_now
@@ -30,6 +34,12 @@ router = APIRouter(prefix="/api/repos/{repo_id}/intelligence", tags=["intelligen
 class ScanRequest(BaseModel):
     files: dict[str, str] = Field(default_factory=dict)
     changed_files: list[str] = Field(default_factory=list)
+    sha: str = Field(default="", max_length=64)
+
+
+class EnqueueIntelligenceJobRequest(BaseModel):
+    dedup_key: str = Field(default="", max_length=200)
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class SandboxRunRequest(BaseModel):
@@ -90,52 +100,95 @@ def scan_repository_intelligence(
 ) -> dict[str, Any]:
     """Run incremental knowledge-graph, architecture, docs & health analysis."""
     require_repo_access(request, repo_id, min_role="write")
-    if len(body.files) > 500:
-        raise HTTPException(status_code=400, detail="too_many_files_max_500")
     store = request.app.state.store
-    graph = RepoKnowledgeGraph(repo_id)
-    for rel_path, content in body.files.items():
-        if not rel_path or rel_path.startswith(("/", "\\")) or ".." in rel_path.split("/"):
-            raise HTTPException(status_code=400, detail="invalid_file_path")
-        graph.index_file(rel_path, content)
-    arch = graph.analyze_architecture(changed_files=body.changed_files)
-    docs = analyze_docs(body.files)
-    langs = detect_languages(list(body.files.keys()))
-
-    items = store.query_prefix(f"REPO#{repo_id}", "ITEM#")
-    quarantined = sum(1 for i in items if str(i.get("state") or "") == "QUARANTINED")
     job_queue = getattr(request.app.state, "job_queue", None)
-    dead_jobs = 0
-    if job_queue is not None and hasattr(job_queue, "get_repo_stats"):
-        dead_jobs = int(job_queue.get_repo_stats(repo_id).get("dead") or 0)
-    health = compute_health_metrics(
-        file_paths=list(body.files.keys()),
-        doc_coverage_ratio=docs["documentationCoverageRatio"],
-        ci_pass_count=0,
-        ci_total_count=0,
-        quarantined_count=quarantined,
-        dead_jobs_count=dead_jobs,
-        cycle_count=len(arch["cycles"]),
-    )
-    now_iso = utc_now().isoformat()
-    store.put_item(
-        {"PK": f"REPO#{repo_id}", "SK": "INTEL#ARCH", "data": arch, "updated_at": now_iso}
-    )
-    store.put_item(
-        {"PK": f"REPO#{repo_id}", "SK": "INTEL#DOCS", "data": docs, "updated_at": now_iso}
-    )
-    store.put_item(
-        {
-            "PK": f"REPO#{repo_id}",
-            "SK": f"INTEL#HEALTH#{new_ulid()}",
-            "data": health,
-            "created_at": now_iso,
+    try:
+        result = run_repository_scan(
+            store=store,
+            repo_id=repo_id,
+            files=body.files,
+            changed_files=body.changed_files,
+            sha=body.sha,
+            trigger="api:manual",
+            job_queue=job_queue,
+            enqueue_health_job=False,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        if detail.startswith("invalid_file_path"):
+            raise HTTPException(status_code=400, detail="invalid_file_path") from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return {"ok": True, **result}
+
+
+@router.get("/jobs")
+def list_intelligence_jobs(
+    request: Request,
+    repo_id: str,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """List repository-scoped durable intelligence jobs and latest scan metadata."""
+    require_repo_access(request, repo_id, write=False)
+    job_queue = getattr(request.app.state, "job_queue", None)
+    latest_scan = _store_get_json(request.app.state.store, repo_id, "INTEL#SCAN#LATEST")
+    if job_queue is None or not hasattr(job_queue, "list_repo_jobs"):
+        return {
+            "jobs": [],
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+            "latestScan": latest_scan,
         }
+    try:
+        rows, total = job_queue.list_repo_jobs(
+            repo_id,
+            group_key_contains="#intel#",
+            limit=limit,
+            offset=offset,
+        )
+    except TypeError:
+        rows, total = job_queue.list_repo_jobs(repo_id, limit=limit, offset=offset)
+    return {
+        "jobs": rows,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "latestScan": latest_scan,
+    }
+
+
+@router.post("/jobs/{job_type}")
+def enqueue_intelligence_job_route(
+    request: Request,
+    repo_id: str,
+    job_type: str,
+    body: EnqueueIntelligenceJobRequest,
+) -> dict[str, Any]:
+    """Enqueue an idempotent typed intelligence job on the existing durable queue."""
+    session, _ = require_repo_access(request, repo_id, min_role="write")
+    if job_type not in INTELLIGENCE_JOB_TYPES:
+        raise HTTPException(status_code=400, detail="unsupported_intelligence_job_type")
+    job_queue = getattr(request.app.state, "job_queue", None)
+    if job_queue is None:
+        raise HTTPException(status_code=503, detail="job_queue_unavailable")
+    payload = dict(body.payload)
+    payload.setdefault("actor", session.github_login)
+    try:
+        validated = validate_intelligence_job_payload(job_type, payload)
+    except NonRetryableJobError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sha = str(validated.get("sha") or validated.get("merge_sha") or validated.get("head_sha") or "")
+    dedup_key = body.dedup_key.strip() or f"intel#{job_type}#{repo_id}#{sha or new_ulid()}"
+    accepted, job_id = enqueue_intelligence_job(
+        job_queue,
+        job_type=job_type,
+        repo_id=repo_id,
+        dedup_key=dedup_key,
+        payload=validated,
+        trigger=f"api:{session.github_login}",
     )
-    store.put_item(
-        {"PK": f"REPO#{repo_id}", "SK": "INTEL#LANGS", "languages": langs, "updated_at": now_iso}
-    )
-    return {"ok": True, "architecture": arch, "docs": docs, "health": health, "languages": langs}
+    return {"ok": True, "accepted": accepted, "jobId": job_id, "jobType": job_type}
 
 
 @router.get("/architecture")
@@ -334,6 +387,7 @@ def create_generated_test(
         "testCode": proposal.test_code,
         "rationale": proposal.rationale,
         "status": proposal.status,
+        "syntaxValidatedOnly": not execution_enabled,
         "sandboxOutput": proposal.sandbox_output,
         "actor": session.github_login,
         "created_at": utc_now().isoformat(),

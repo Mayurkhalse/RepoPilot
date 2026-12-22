@@ -76,6 +76,8 @@ class AppSettings(BaseSettings):
     )
     # Sandbox execution gate (default False — non-OS-isolated arbitrary execution disabled)
     sandbox_execution_enabled: bool = Field(default=False, alias="SANDBOX_EXECUTION_ENABLED")
+    # MergeExecutor PR-creation gate (default False — never enables automatic merging)
+    merge_executor_enabled: bool = Field(default=False, alias="MERGE_EXECUTOR_ENABLED")
 
     def missing_production_vars(self) -> list[str]:
         """Return names of missing required environment variables in production."""

@@ -184,6 +184,10 @@ def build_container(
             github_app_private_key=settings.github_app_private_key,
             token_provider=active_tokens,
             bot_login=settings.bot_login,
+            job_queue=active_queue,
+            notification_service=active_notif_service,
+            sandbox_execution_enabled=settings.sandbox_execution_enabled,
+            merge_executor_enabled=settings.merge_executor_enabled,
         )
         active_worker = DurableJobWorker(
             active_queue,
