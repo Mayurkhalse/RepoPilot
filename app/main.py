@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from app.api import router as api_router
 from app.auth import AuthStore
 from app.container import BackendContainer, build_container
+from app.intelligence_api import router as intelligence_router
 from app.settings import AppSettings
 from app.worker import DurableJobWorker
 from core.ddb import active_session_key
@@ -148,6 +149,7 @@ def create_app(
             allow_headers=["Content-Type", "X-CSRF-Token", "Authorization"],
         )
     app.include_router(api_router)
+    app.include_router(intelligence_router)
 
     @app.get("/healthz")
     def healthz(request: Request) -> JSONResponse:

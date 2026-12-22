@@ -74,6 +74,8 @@ class AppSettings(BaseSettings):
     require_explicit_merge_approval: bool = Field(
         default=True, alias="REPOPILOT_REQUIRE_EXPLICIT_MERGE_APPROVAL"
     )
+    # Sandbox execution gate (default False — non-OS-isolated arbitrary execution disabled)
+    sandbox_execution_enabled: bool = Field(default=False, alias="SANDBOX_EXECUTION_ENABLED")
 
     def missing_production_vars(self) -> list[str]:
         """Return names of missing required environment variables in production."""

@@ -156,3 +156,104 @@ CREATE INDEX IF NOT EXISTS idx_jobs_group_status_created
 INSERT INTO schema_migrations (version)
 VALUES ('0003_operational_automation')
 ON CONFLICT (version) DO NOTHING;
+
+-- Milestone 3: Advanced intelligence & engineering automation (0004_advanced_intelligence).
+-- NOTE: These seven relational tables are RESERVED schema for future query optimization.
+-- Current Milestone 3 persistence intentionally uses `kv_items` (`INTEL#*`) scoped by `REPO#{id}`.
+CREATE TABLE IF NOT EXISTS sandbox_runs (
+    id             bigserial PRIMARY KEY,
+    repo_id        text NOT NULL,
+    ref_sha        text NOT NULL DEFAULT '',
+    language       text NOT NULL,
+    command        text NOT NULL,
+    status         text NOT NULL CHECK (status IN ('passed', 'failed', 'timeout', 'error', 'cancelled')),
+    exit_code      int NULL,
+    duration_ms    int NOT NULL DEFAULT 0,
+    timed_out      boolean NOT NULL DEFAULT false,
+    output_excerpt text NOT NULL DEFAULT '',
+    created_at     timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sandbox_runs_repo_created
+    ON sandbox_runs (repo_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS generated_tests (
+    id             bigserial PRIMARY KEY,
+    repo_id        text NOT NULL,
+    pr_number      int NOT NULL DEFAULT 0,
+    head_sha       text NOT NULL DEFAULT '',
+    file_path      text NOT NULL,
+    test_code      text NOT NULL,
+    rationale      text NOT NULL DEFAULT '',
+    sandbox_run_id bigint NULL REFERENCES sandbox_runs(id) ON DELETE SET NULL,
+    status         text NOT NULL CHECK (status IN ('proposed', 'syntax_valid', 'syntax_invalid', 'passed', 'failed')),
+    created_at     timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_generated_tests_repo_created
+    ON generated_tests (repo_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS post_merge_events (
+    id               bigserial PRIMARY KEY,
+    repo_id          text NOT NULL,
+    pr_number        int NOT NULL,
+    merge_sha        text NOT NULL,
+    ci_status        text NOT NULL,
+    failure_sha      text NOT NULL DEFAULT '',
+    correlation_note text NOT NULL DEFAULT '',
+    revert_proposal  jsonb NOT NULL DEFAULT '{}'::jsonb,
+    status           text NOT NULL CHECK (status IN ('observed', 'incident_created', 'revert_proposed', 'resolved')),
+    dedup_key        text NOT NULL UNIQUE,
+    created_at       timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_merge_events_repo_created
+    ON post_merge_events (repo_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS knowledge_nodes (
+    repo_id    text NOT NULL,
+    node_id    text NOT NULL,
+    kind       text NOT NULL,
+    path       text NOT NULL DEFAULT '',
+    label      text NOT NULL,
+    metadata   jsonb NOT NULL DEFAULT '{}'::jsonb,
+    updated_at timestamptz NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (repo_id, node_id)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_edges (
+    repo_id   text NOT NULL,
+    source_id text NOT NULL,
+    target_id text NOT NULL,
+    relation  text NOT NULL,
+    evidence  text NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_id, source_id, target_id, relation)
+);
+
+CREATE TABLE IF NOT EXISTS health_snapshots (
+    id         bigserial PRIMARY KEY,
+    repo_id    text NOT NULL,
+    metrics    jsonb NOT NULL DEFAULT '{}'::jsonb,
+    summary    text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_health_snapshots_repo_created
+    ON health_snapshots (repo_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS feedback_events (
+    id          bigserial PRIMARY KEY,
+    repo_id     text NOT NULL,
+    item_ref    text NOT NULL DEFAULT '',
+    signal_kind text NOT NULL,
+    actor       text NOT NULL DEFAULT '',
+    note        text NOT NULL DEFAULT '',
+    created_at  timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_feedback_events_repo_created
+    ON feedback_events (repo_id, created_at DESC, id DESC);
+
+INSERT INTO schema_migrations (version)
+VALUES ('0004_advanced_intelligence')
+ON CONFLICT (version) DO NOTHING;
