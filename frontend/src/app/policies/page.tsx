@@ -5,7 +5,16 @@ import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 import { useRepoPilot } from "@/hooks/useRepoPilot";
-import { Badge, Button, Card, CardHeader, Dialog } from "@/components/ui/primitives";
+import { repoPilotApi } from "@/lib/api/client";
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  Dialog,
+  EmptyState,
+  Skeleton,
+} from "@/components/ui/primitives";
 import type { PolicyConfig } from "@/types/repopilot";
 
 const policySchema = z.object({
@@ -29,6 +38,8 @@ const policySchema = z.object({
 
 type PolicyFormValues = z.infer<typeof policySchema>;
 
+type BackendConfig = Record<string, unknown>;
+
 function toFormValues(p: PolicyConfig): PolicyFormValues {
   return {
     enabled: p.enabled,
@@ -48,24 +59,148 @@ function toFormValues(p: PolicyConfig): PolicyFormValues {
   };
 }
 
+function fromBackendConfig(repoId: string, raw: BackendConfig): PolicyConfig {
+  const agent = (raw.agent ?? {}) as Record<string, unknown>;
+  const merge = (raw.merge_policy ?? {}) as Record<string, unknown>;
+  const types = (merge.types ?? {}) as Record<string, Record<string, unknown>>;
+  const hardFloor = (raw.hard_floor ?? {}) as Record<string, unknown>;
+  const limits = (raw.limits ?? {}) as Record<string, unknown>;
+  const prClass = (raw.pr_classification ?? {}) as Record<string, unknown>;
+  const size = (prClass.size ?? {}) as Record<string, Record<string, unknown>>;
+  const docsRule = types.docs ?? {};
+  const medRule = types.medium ?? {};
+  const medRequires = Array.isArray(medRule.requires) ? medRule.requires.map(String) : [];
+  const paths = Array.isArray(hardFloor.never_merge_paths)
+    ? hardFloor.never_merge_paths.map(String)
+    : [".github/workflows/**", "**/auth/**", "package.json"];
+  return {
+    repoId,
+    enabled: Boolean(merge.enabled ?? false),
+    agentMode: agent.mode === "comment_and_merge" ? "comment_and_merge" : "comment_only",
+    replyToIssues: Boolean(agent.reply_to_issues ?? true),
+    requireExplicitMergeApproval: medRequires.includes("maintainer_ack"),
+    requireCiPass: Boolean(hardFloor.require_ci_pass ?? true),
+    maxAutoMergeLines: Number(size.small?.max_lines ?? 50),
+    maxCommentsPerHour: Number(limits.comments_per_hour ?? 20),
+    maxLabelsPerHour: Number(limits.labels_per_hour ?? 60),
+    vetoWindowHours: Number(docsRule.veto_window_hours ?? 2),
+    duplicateThreshold: Number(agent.duplicate_threshold ?? 0.88),
+    protectedPaths: paths.length > 0 ? paths : [".github/workflows/**"],
+    allowDocsAutoMerge: Boolean(docsRule.allow ?? false),
+    allowMediumWithAck: Boolean(medRule.allow ?? false),
+    blockSecuritySensitive: true,
+  };
+}
+
+function toBackendConfig(base: BackendConfig | null, p: PolicyConfig): BackendConfig {
+  const next: BackendConfig = base ? JSON.parse(JSON.stringify(base)) : { version: 1, holiday_mode: { back_on: "TBD" } };
+  const agent = ((next.agent ?? {}) as Record<string, unknown>);
+  agent.mode = p.agentMode;
+  agent.reply_to_issues = p.replyToIssues;
+  agent.duplicate_threshold = p.duplicateThreshold;
+  next.agent = agent;
+
+  const merge = ((next.merge_policy ?? {}) as Record<string, unknown>);
+  merge.enabled = p.enabled;
+  const types = ((merge.types ?? {}) as Record<string, Record<string, unknown>>);
+  const docs = { ...(types.docs ?? {}) };
+  docs.allow = p.allowDocsAutoMerge;
+  docs.veto_window_hours = p.vetoWindowHours;
+  types.docs = docs;
+  const med = { ...(types.medium ?? {}) };
+  med.allow = p.allowMediumWithAck;
+  const reqs = new Set(Array.isArray(med.requires) ? med.requires.map(String) : ["ci", "generated_tests"]);
+  if (p.requireExplicitMergeApproval) reqs.add("maintainer_ack");
+  else reqs.delete("maintainer_ack");
+  med.requires = Array.from(reqs);
+  types.medium = med;
+  merge.types = types;
+  next.merge_policy = merge;
+
+  const hardFloor = ((next.hard_floor ?? {}) as Record<string, unknown>);
+  hardFloor.never_merge_paths = p.protectedPaths;
+  hardFloor.require_ci_pass = p.requireCiPass;
+  next.hard_floor = hardFloor;
+
+  const limits = ((next.limits ?? {}) as Record<string, unknown>);
+  limits.comments_per_hour = p.maxCommentsPerHour;
+  limits.labels_per_hour = p.maxLabelsPerHour;
+  next.limits = limits;
+
+  const prClass = ((next.pr_classification ?? {}) as Record<string, unknown>);
+  const size = ((prClass.size ?? {}) as Record<string, Record<string, unknown>>);
+  size.small = { ...(size.small ?? {}), max_lines: p.maxAutoMergeLines, max_files: Number(size.small?.max_files ?? 2) };
+  prClass.size = size;
+  next.pr_classification = prClass;
+  return next;
+}
+
 export default function PoliciesPage() {
-  const { selectedRepo, policies, updatePolicyLocal } = useRepoPilot();
-  const current = policies[selectedRepo.repoId]!;
+  const {
+    selectedRepo,
+    policies,
+    updatePolicyLocal,
+    mockMode,
+    authLoading,
+    authUser,
+    loginUrl,
+    pushToast,
+  } = useRepoPilot();
+  const [livePolicy, setLivePolicy] = useState<PolicyConfig | null>(null);
+  const [rawBackendConfig, setRawBackendConfig] = useState<BackendConfig | null>(null);
+  const [loading, setLoading] = useState(!mockMode);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [pendingSave, setPendingSave] = useState<PolicyConfig | null>(null);
   const [formErrors, setFormErrors] = useState<string[]>([]);
+
+  const current = mockMode ? (policies[selectedRepo.repoId] ?? null) : livePolicy;
 
   const {
     register,
     handleSubmit,
     reset,
     formState: { isDirty },
-  } = useForm<PolicyFormValues>({
-    defaultValues: toFormValues(current),
-  });
+  } = useForm<PolicyFormValues>();
 
   useEffect(() => {
-    reset(toFormValues(current));
-    setFormErrors([]);
+    if (mockMode) return;
+    if (!selectedRepo.repoId) {
+      setLivePolicy(null);
+      setRawBackendConfig(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setError(null);
+    repoPilotApi
+      .getPolicy(selectedRepo.repoId)
+      .then((res) => {
+        if (!active) return;
+        const raw = res as unknown as BackendConfig;
+        setRawBackendConfig(raw);
+        setLivePolicy(fromBackendConfig(selectedRepo.repoId, raw));
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setLivePolicy(null);
+        setError(err instanceof Error ? err.message : "Failed to load repository policy");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mockMode, selectedRepo.repoId]);
+
+  useEffect(() => {
+    if (current) {
+      reset(toFormValues(current));
+      setFormErrors([]);
+    }
   }, [current, reset]);
 
   const onSubmit = handleSubmit((raw) => {
@@ -99,20 +234,107 @@ export default function PoliciesPage() {
     });
   });
 
+  async function confirmSave() {
+    if (!pendingSave) return;
+    if (mockMode) {
+      updatePolicyLocal(selectedRepo.repoId, pendingSave);
+      setPendingSave(null);
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const payload = toBackendConfig(rawBackendConfig, pendingSave);
+      const saved = (await repoPilotApi.updatePolicy(
+        selectedRepo.repoId,
+        payload
+      )) as unknown as BackendConfig;
+      setRawBackendConfig(saved);
+      setLivePolicy(fromBackendConfig(selectedRepo.repoId, saved));
+      setPendingSave(null);
+      pushToast({ tone: "success", title: "Policy saved to backend" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save policy";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Policy update failed", description: msg });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!mockMode && !authLoading && !authUser) {
+    return (
+      <EmptyState
+        title="Sign in to manage policies"
+        description="Authenticate with GitHub to view or edit repository policy rules."
+        action={
+          <a
+            href={loginUrl}
+            className="inline-flex rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas hover:opacity-90"
+          >
+            Sign in with GitHub
+          </a>
+        }
+      />
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-10 w-64" />
+        <Skeleton className="h-48 w-full" />
+        <Skeleton className="h-32 w-full" />
+      </div>
+    );
+  }
+
+  if (!current) {
+    return (
+      <div className="space-y-3">
+        {error && (
+          <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+            {error}
+          </div>
+        )}
+        <EmptyState
+          title="Policy unavailable"
+          description={
+            error ?? "Select a connected repository to load its policy configuration."
+          }
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold text-fg">Policies</h1>
           <p className="text-xs text-fg-muted">
-            Local mock editor mirroring <code className="rounded bg-canvas-inset px-1 font-mono">holiday-mode.yml</code> rules. No backend policy update endpoint exists yet.
+            {mockMode ? (
+              <>
+                Local mock editor mirroring <code className="rounded bg-canvas-inset px-1 font-mono">holiday-mode.yml</code> rules.
+              </>
+            ) : (
+              <>
+                Repository policy validated against backend schema and persisted for <code className="rounded bg-canvas-inset px-1 font-mono">{selectedRepo.fullName}</code>.
+              </>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-2">
           {isDirty && <Badge tone="attention">Unsaved changes</Badge>}
-          <Badge>Mock state only</Badge>
+          {mockMode && <Badge>Mock state only</Badge>}
         </div>
       </div>
+
+      {error && (
+        <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+          {error}
+        </div>
+      )}
 
       {formErrors.length > 0 && (
         <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
@@ -158,12 +380,7 @@ export default function PoliciesPage() {
               <span className="font-medium text-fg">Allow docs-only auto-merge rule</span>
             </label>
             <label className="flex items-center gap-2 text-fg-muted">
-              <input
-                type="checkbox"
-                checked
-                disabled
-                className="rounded border-border"
-              />
+              <input type="checkbox" checked disabled className="rounded border-border" />
               <span>Block security-sensitive PRs (hard floor)</span>
             </label>
 
@@ -256,7 +473,7 @@ export default function PoliciesPage() {
               className="w-full rounded-md border border-border bg-canvas px-2.5 py-1.5 font-mono text-[11px] text-fg"
             />
             <p className="text-fg-muted">
-              Any PR touching these paths is denied by deterministic policy (`hard_floor.paths`).
+              Any PR touching these paths is denied by deterministic policy (`hard_floor.never_merge_paths`).
             </p>
           </div>
         </Card>
@@ -264,12 +481,12 @@ export default function PoliciesPage() {
         <div className="flex items-center justify-end gap-2">
           <Button
             type="button"
-            disabled={!isDirty}
+            disabled={!isDirty || saving}
             onClick={() => reset(toFormValues(current))}
           >
             Discard changes
           </Button>
-          <Button type="submit" variant="primary" disabled={!isDirty}>
+          <Button type="submit" variant="primary" disabled={!isDirty || saving}>
             Review & save policy
           </Button>
         </div>
@@ -277,28 +494,30 @@ export default function PoliciesPage() {
 
       <Dialog
         open={pendingSave !== null}
-        title="Confirm policy update (mock mode)"
-        description="This updates local frontend preview state only; no backend policy endpoint is connected."
-        onClose={() => setPendingSave(null)}
+        title={mockMode ? "Confirm policy update (mock mode)" : "Confirm policy update"}
+        description={
+          mockMode
+            ? "This updates local frontend preview state only."
+            : "This validates and persists the policy to the backend database and config snapshot."
+        }
+        onClose={() => !saving && setPendingSave(null)}
       >
         <div className="space-y-3 text-xs">
           <p className="flex items-start gap-2 text-fg-muted">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-attention" />
-            Changes for <strong>{selectedRepo.fullName}</strong> will be stored in memory until page refresh.
+            Save policy changes for <strong>{selectedRepo.fullName}</strong>?
           </p>
           <div className="flex justify-end gap-2">
-            <Button size="sm" onClick={() => setPendingSave(null)}>
+            <Button size="sm" disabled={saving} onClick={() => setPendingSave(null)}>
               Cancel
             </Button>
             <Button
               size="sm"
               variant="primary"
-              onClick={() => {
-                if (pendingSave) updatePolicyLocal(selectedRepo.repoId, pendingSave);
-                setPendingSave(null);
-              }}
+              disabled={saving}
+              onClick={() => void confirmSave()}
             >
-              Confirm save (mock)
+              {saving ? "Saving…" : mockMode ? "Confirm save (mock)" : "Confirm save"}
             </Button>
           </div>
         </div>

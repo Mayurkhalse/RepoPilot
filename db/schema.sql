@@ -66,3 +66,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_one_running_per_group
 INSERT INTO schema_migrations (version)
 VALUES ('0001_initial_free_deployment')
 ON CONFLICT (version) DO NOTHING;
+
+-- Dashboard authentication sessions and one-time OAuth CSRF state tokens (0002_dashboard_auth).
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state          text PRIMARY KEY,
+    redirect_after text NOT NULL DEFAULT '/',
+    expires_at     timestamptz NOT NULL,
+    created_at     timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_states_expires
+    ON oauth_states (expires_at);
+
+CREATE TABLE IF NOT EXISTS dashboard_sessions (
+    session_id          text PRIMARY KEY,
+    github_user_id      bigint NOT NULL,
+    github_login        text NOT NULL,
+    avatar_url          text NOT NULL DEFAULT '',
+    csrf_token          text NOT NULL,
+    repo_permissions    jsonb NOT NULL DEFAULT '{}'::jsonb,
+    expires_at          timestamptz NOT NULL,
+    created_at          timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expires
+    ON dashboard_sessions (expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_user
+    ON dashboard_sessions (github_user_id);
+
+INSERT INTO schema_migrations (version)
+VALUES ('0002_dashboard_auth')
+ON CONFLICT (version) DO NOTHING;

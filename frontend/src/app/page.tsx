@@ -19,19 +19,34 @@ import { formatRelativeTime } from "@/lib/utils/format";
 import type { ActivityEvent } from "@/types/repopilot";
 
 export default function OverviewPage() {
-  const { selectedRepo, quarantineItems } = useRepoPilot();
+  const { selectedRepo, quarantineItems, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
+  const [liveQuarantineCount, setLiveQuarantineCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!selectedRepo.repoId) {
+      setActivity([]);
+      setLiveQuarantineCount(0);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     let active = true;
     setLoading(true);
     setError(null);
-    repoPilotApi
-      .listActivity(selectedRepo.repoId)
-      .then((rows) => {
-        if (active) setActivity(rows);
+    Promise.all([
+      repoPilotApi.listActivity(selectedRepo.repoId),
+      repoPilotApi.listQuarantine(selectedRepo.repoId),
+    ])
+      .then(([rows, qRows]) => {
+        if (active) {
+          setActivity(rows);
+          setLiveQuarantineCount(
+            qRows.filter((q) => q.status === "pending" || q.status === "hard_blocked").length
+          );
+        }
       })
       .catch((err: unknown) => {
         if (active) setError(err instanceof Error ? err.message : "Failed to load activity");
@@ -44,12 +59,32 @@ export default function OverviewPage() {
     };
   }, [selectedRepo.repoId]);
 
-  const repoQuarantine = quarantineItems.filter(
-    (q) => q.repoId === selectedRepo.repoId && (q.status === "pending" || q.status === "hard_blocked")
-  );
+  const quarantineCount = mockMode
+    ? quarantineItems.filter(
+        (q) =>
+          q.repoId === selectedRepo.repoId && (q.status === "pending" || q.status === "hard_blocked")
+      ).length
+    : liveQuarantineCount;
   const securityEvents = activity.filter(
     (e) => e.outcome === "denied" || e.outcome === "quarantined" || e.outcome === "error"
   );
+
+  if (!mockMode && !authLoading && !authUser) {
+    return (
+      <EmptyState
+        title="Sign in to view your repositories"
+        description="Authenticate with GitHub to load live repository status and activity."
+        action={
+          <a
+            href={loginUrl}
+            className="inline-flex rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas hover:opacity-90"
+          >
+            Sign in with GitHub
+          </a>
+        }
+      />
+    );
+  }
 
   return (
     <div className="space-y-5">
@@ -118,7 +153,7 @@ export default function OverviewPage() {
             <span>Quarantined actions</span>
             <ShieldAlert className="h-4 w-4 text-danger" />
           </div>
-          <p className="mt-1.5 text-2xl font-semibold text-fg">{repoQuarantine.length}</p>
+          <p className="mt-1.5 text-2xl font-semibold text-fg">{quarantineCount}</p>
         </Link>
       </div>
 

@@ -12,9 +12,10 @@ import type { IssueItem } from "@/types/repopilot";
 const PAGE_SIZE = 10;
 
 export default function IssuesPage() {
-  const { selectedRepo, globalSearch } = useRepoPilot();
+  const { selectedRepo, globalSearch, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [issues, setIssues] = useState<IssueItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<"open" | "closed">("open");
   const [search, setSearch] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("all");
@@ -23,13 +24,27 @@ export default function IssuesPage() {
   const [selectedIssue, setSelectedIssue] = useState<IssueItem | null>(null);
 
   useEffect(() => {
+    if (!selectedRepo.repoId) {
+      setIssues([]);
+      setSelectedIssue(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     let active = true;
     setLoading(true);
+    setError(null);
     setSelectedIssue(null);
     repoPilotApi
       .listIssues(selectedRepo.repoId)
       .then((rows) => {
         if (active) setIssues(rows);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setIssues([]);
+          setError(err instanceof Error ? err.message : "Failed to load issues");
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -63,6 +78,23 @@ export default function IssuesPage() {
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paged = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
+  if (!mockMode && !authLoading && !authUser) {
+    return (
+      <EmptyState
+        title="Sign in to view issues"
+        description="Authenticate with GitHub to load repository issues."
+        action={
+          <a
+            href={loginUrl}
+            className="inline-flex rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas hover:opacity-90"
+          >
+            Sign in with GitHub
+          </a>
+        }
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -73,6 +105,12 @@ export default function IssuesPage() {
           </p>
         </div>
       </div>
+
+      {error && (
+        <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+          {error}
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2">

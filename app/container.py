@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from app.auth import AuthStore, InMemoryAuthStore, PostgresAuthStore
 from app.github_auth import InstallationTokenProvider
 from app.settings import AppSettings
 from app.worker import DurableJobWorker, build_default_processor
@@ -78,6 +79,7 @@ class BackendContainer:
     owns_llm: bool = False
     token_provider: InstallationTokenProvider | None = None
     worker: DurableJobWorker | None = None
+    auth_store: AuthStore | None = None
 
     def close(self) -> None:
         if self.worker is not None:
@@ -98,6 +100,7 @@ def build_container(
     llm_client: Any | None = None,
     token_provider: InstallationTokenProvider | None = None,
     worker: DurableJobWorker | None = None,
+    auth_store: AuthStore | None = None,
     initialize_schema: bool = True,
 ) -> BackendContainer:
     """Compose all backend dependencies from a single `AppSettings` source."""
@@ -165,6 +168,12 @@ def build_container(
             lease_seconds=settings.worker_lease_seconds,
         )
 
+    active_auth = auth_store
+    if active_auth is None:
+        active_auth = (
+            PostgresAuthStore(active_pool) if active_pool is not None else InMemoryAuthStore()
+        )
+
     return BackendContainer(
         settings=settings,
         pool=active_pool,
@@ -176,4 +185,5 @@ def build_container(
         owns_llm=owns_llm,
         token_provider=active_tokens,
         worker=active_worker,
+        auth_store=active_auth,
     )

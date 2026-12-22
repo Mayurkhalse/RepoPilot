@@ -113,19 +113,31 @@ export function PolicyDecisionPanel({
 function eventIcon(type: ActivityEvent["eventType"]) {
   switch (type) {
     case "webhook_received":
+    case "item_opened":
       return <Webhook className="h-3.5 w-3.5 text-fg-muted" />;
     case "issue_classified":
     case "pr_analyzed":
+    case "classified":
+    case "guard_screened":
       return <Bot className="h-3.5 w-3.5 text-accent" />;
     case "merge_performed":
+    case "merged_by_agent":
       return <GitMerge className="h-3.5 w-3.5 text-merged" />;
     case "incident_activated":
+    case "incident_declared":
+    case "guard_blocked":
+    case "vetoed":
       return <ShieldAlert className="h-3.5 w-3.5 text-danger" />;
     case "session_changed":
+    case "session_started":
+    case "session_ended":
       return <Sliders className="h-3.5 w-3.5 text-accent" />;
     case "action_rejected":
+    case "reply_blocked":
+    case "merge_refused":
       return <AlertTriangle className="h-3.5 w-3.5 text-attention" />;
     case "policy_evaluation":
+    case "verification_finished":
       return <GitPullRequest className="h-3.5 w-3.5 text-fg-muted" />;
     default:
       return <Activity className="h-3.5 w-3.5 text-open" />;

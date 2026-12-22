@@ -9,20 +9,34 @@ import { ActivityTimeline } from "@/components/shared/StatusWidgets";
 import type { ActivityEvent } from "@/types/repopilot";
 
 export default function ActivityPage() {
-  const { selectedRepo, globalSearch } = useRepoPilot();
+  const { selectedRepo, globalSearch, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState("all");
   const [outcomeFilter, setOutcomeFilter] = useState("all");
 
   useEffect(() => {
+    if (!selectedRepo.repoId) {
+      setEvents([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     let active = true;
     setLoading(true);
+    setError(null);
     repoPilotApi
       .listActivity(selectedRepo.repoId)
       .then((rows) => {
         if (active) setEvents(rows);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setEvents([]);
+          setError(err instanceof Error ? err.message : "Failed to load activity");
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -49,6 +63,23 @@ export default function ActivityPage() {
     });
   }, [events, typeFilter, outcomeFilter, search, globalSearch]);
 
+  if (!mockMode && !authLoading && !authUser) {
+    return (
+      <EmptyState
+        title="Sign in to view activity"
+        description="Authenticate with GitHub to inspect repository audit events."
+        action={
+          <a
+            href={loginUrl}
+            className="inline-flex rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas hover:opacity-90"
+          >
+            Sign in with GitHub
+          </a>
+        }
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div>
@@ -57,6 +88,12 @@ export default function ActivityPage() {
           Chronological audit trail of webhooks, classifications, policy decisions, and executed actions.
         </p>
       </div>
+
+      {error && (
+        <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+          {error}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[220px] flex-1">
@@ -76,15 +113,17 @@ export default function ActivityPage() {
           className="rounded-md border border-border bg-canvas px-2.5 py-1.5 text-xs text-fg"
         >
           <option value="all">All event types</option>
-          <option value="webhook_received">Webhook received</option>
-          <option value="issue_classified">Issue classified</option>
-          <option value="pr_analyzed">PR analyzed</option>
-          <option value="policy_evaluation">Policy evaluation</option>
-          <option value="action_executed">Action executed</option>
-          <option value="action_rejected">Action rejected</option>
-          <option value="merge_performed">Merge performed</option>
-          <option value="incident_activated">Incident activated</option>
-          <option value="session_changed">Session changed</option>
+          <option value="session_started">Session started</option>
+          <option value="session_ended">Session ended</option>
+          <option value="item_opened">Item opened</option>
+          <option value="guard_screened">Guard screened</option>
+          <option value="guard_blocked">Guard blocked</option>
+          <option value="classified">Classified</option>
+          <option value="reply_posted">Reply posted</option>
+          <option value="verification_finished">Verification finished</option>
+          <option value="vetoed">Vetoed</option>
+          <option value="incident_declared">Incident declared</option>
+          <option value="feedback_quarantine_released">Quarantine decision</option>
         </select>
         <select
           aria-label="Filter by outcome"

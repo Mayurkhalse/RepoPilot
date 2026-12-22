@@ -14,22 +14,37 @@ import { formatRelativeTime, shortSha } from "@/lib/utils/format";
 import type { PullRequestItem } from "@/types/repopilot";
 
 export default function PullRequestsPage() {
-  const { selectedRepo, globalSearch } = useRepoPilot();
+  const { selectedRepo, globalSearch, mockMode, authLoading, authUser, loginUrl } = useRepoPilot();
   const [prs, setPrs] = useState<PullRequestItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [riskFilter, setRiskFilter] = useState("all");
   const [stateFilter, setStateFilter] = useState("all");
   const [selectedPr, setSelectedPr] = useState<PullRequestItem | null>(null);
 
   useEffect(() => {
+    if (!selectedRepo.repoId) {
+      setPrs([]);
+      setSelectedPr(null);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     let active = true;
     setLoading(true);
+    setError(null);
     setSelectedPr(null);
     repoPilotApi
       .listPullRequests(selectedRepo.repoId)
       .then((rows) => {
         if (active) setPrs(rows);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setPrs([]);
+          setError(err instanceof Error ? err.message : "Failed to load pull requests");
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -51,6 +66,23 @@ export default function PullRequestsPage() {
     });
   }, [prs, riskFilter, stateFilter, search, globalSearch]);
 
+  if (!mockMode && !authLoading && !authUser) {
+    return (
+      <EmptyState
+        title="Sign in to view pull requests"
+        description="Authenticate with GitHub to load repository pull requests."
+        action={
+          <a
+            href={loginUrl}
+            className="inline-flex rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas hover:opacity-90"
+          >
+            Sign in with GitHub
+          </a>
+        }
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <div>
@@ -59,6 +91,12 @@ export default function PullRequestsPage() {
           Merge eligibility is driven strictly by the authoritative backend policy decision, never by AI recommendations.
         </p>
       </div>
+
+      {error && (
+        <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+          {error}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[220px] flex-1">

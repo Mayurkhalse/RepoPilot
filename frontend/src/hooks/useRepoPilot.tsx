@@ -7,7 +7,7 @@ import {
   MOCK_REPOS,
   MOCK_SESSIONS,
 } from "@/lib/mocks/data";
-import { isMockMode } from "@/lib/api/client";
+import { ApiError, getGitHubLoginUrl, isMockMode, repoPilotApi, type AuthUser } from "@/lib/api/client";
 import type { PolicyConfig, QuarantineItem, Repo, SessionInfo } from "@/types/repopilot";
 
 interface ToastMessage {
@@ -21,6 +21,11 @@ interface RepoPilotContextValue {
   repos: Repo[];
   selectedRepo: Repo;
   setSelectedRepoId: (repoId: string) => void;
+  authUser: AuthUser | null;
+  authLoading: boolean;
+  authError: string | null;
+  loginUrl: string;
+  logout: () => Promise<void>;
   theme: "light" | "dark";
   toggleTheme: () => void;
   mockMode: boolean;
@@ -44,13 +49,59 @@ interface RepoPilotContextValue {
 const RepoPilotContext = createContext<RepoPilotContextValue | null>(null);
 
 export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
-  const [selectedRepoId, setSelectedRepoId] = useState<string>(MOCK_REPOS[0]?.repoId ?? "");
+  const mockMode = isMockMode();
+  const [repos, setRepos] = useState<Repo[]>(mockMode ? MOCK_REPOS : []);
+  const [selectedRepoId, setSelectedRepoId] = useState<string>(
+    mockMode ? (MOCK_REPOS[0]?.repoId ?? "") : ""
+  );
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(!mockMode);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [globalSearch, setGlobalSearch] = useState("");
-  const [policies, setPolicies] = useState<Record<string, PolicyConfig>>(MOCK_POLICIES);
-  const [quarantineItems, setQuarantineItems] = useState<QuarantineItem[]>(MOCK_QUARANTINE);
-  const [sessions, setSessions] = useState<Record<string, SessionInfo>>(MOCK_SESSIONS);
+  const [policies, setPolicies] = useState<Record<string, PolicyConfig>>(
+    mockMode ? MOCK_POLICIES : {}
+  );
+  const [quarantineItems, setQuarantineItems] = useState<QuarantineItem[]>(
+    mockMode ? MOCK_QUARANTINE : []
+  );
+  const [sessions, setSessions] = useState<Record<string, SessionInfo>>(
+    mockMode ? MOCK_SESSIONS : {}
+  );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  useEffect(() => {
+    if (mockMode) return;
+    let cancelled = false;
+    (async () => {
+      setAuthLoading(true);
+      setAuthError(null);
+      try {
+        const user = await repoPilotApi.getMe();
+        if (cancelled) return;
+        setAuthUser(user);
+        const liveRepos = await repoPilotApi.listRepos();
+        if (cancelled) return;
+        setRepos(liveRepos);
+        if (liveRepos[0]) {
+          setSelectedRepoId((prev) => prev || liveRepos[0]!.repoId);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setAuthUser(null);
+          setRepos([]);
+        } else {
+          setAuthError(err instanceof Error ? err.message : "Failed to connect to backend API");
+        }
+      } finally {
+        if (!cancelled) setAuthLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [mockMode]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -129,19 +180,63 @@ export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
     [pushToast]
   );
 
+  const logout = useCallback(async () => {
+    if (mockMode) return;
+    try {
+      await repoPilotApi.logout();
+      setAuthUser(null);
+      setRepos([]);
+      setSelectedRepoId("");
+      pushToast({ tone: "info", title: "Signed out" });
+    } catch (err) {
+      pushToast({
+        tone: "danger",
+        title: "Sign-out failed",
+        description: err instanceof Error ? err.message : "Unknown error",
+      });
+    }
+  }, [mockMode, pushToast]);
+
+  const emptyRepoFallback = useMemo<Repo>(
+    () => ({
+      repoId: "",
+      owner: "",
+      name: "No repository",
+      fullName: "No repository connected",
+      defaultBranch: "main",
+      installationId: 0,
+      connectionStatus: "unverified",
+      holidayModeActive: false,
+      backOn: null,
+      incidentLevel: 0,
+      automationMode: "comment_only",
+      openIssuesCount: 0,
+      openPrsCount: 0,
+      pendingApprovalsCount: 0,
+      quarantinedCount: 0,
+      lastWebhookAt: "",
+    }),
+    []
+  );
+
   const selectedRepo = useMemo(
-    () => MOCK_REPOS.find((r) => r.repoId === selectedRepoId) ?? MOCK_REPOS[0]!,
-    [selectedRepoId]
+    () => repos.find((r) => r.repoId === selectedRepoId) ?? repos[0] ?? emptyRepoFallback,
+    [repos, selectedRepoId, emptyRepoFallback]
   );
 
   const value = useMemo<RepoPilotContextValue>(
     () => ({
-      repos: MOCK_REPOS,
+      repos,
       selectedRepo,
       setSelectedRepoId,
+      authUser,
+      authLoading,
+      authError,
+      loginUrl: getGitHubLoginUrl("/"),
+      logout,
       theme,
       toggleTheme,
-      mockMode: isMockMode(),
+      mockMode,
       globalSearch,
       setGlobalSearch,
       policies,
@@ -155,8 +250,14 @@ export function RepoPilotProvider({ children }: { children: React.ReactNode }) {
       dismissToast,
     }),
     [
+      repos,
       selectedRepo,
+      authUser,
+      authLoading,
+      authError,
+      logout,
       theme,
+      mockMode,
       toggleTheme,
       globalSearch,
       policies,

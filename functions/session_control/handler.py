@@ -206,6 +206,57 @@ def handle_slash_command(
             actor=sender_login,
             summary="Holiday mode ended by maintainer",
         )
+        try:
+            from functions.digest.handler import generate_and_archive_digest
+
+            d_pk, d_sk = f"REPO#{repo_id}", f"DIGEST#{active_session_id}"
+            claimed = store.put_item(
+                {
+                    "PK": d_pk,
+                    "SK": d_sk,
+                    "repo_id": repo_id,
+                    "session_id": active_session_id,
+                    "status": "generating",
+                    "created_at": utc_now().isoformat(),
+                },
+                if_not_exists=True,
+            )
+            if claimed:
+                try:
+                    res = generate_and_archive_digest(
+                        repo_full_name=repo_full_name,
+                        repo_id=repo_id,
+                        session_id=active_session_id,
+                        date_label=utc_now().date().isoformat(),
+                        store=store,
+                        object_store=object_store,
+                    )
+                    store.put_item(
+                        {
+                            "PK": d_pk,
+                            "SK": d_sk,
+                            "repo_id": repo_id,
+                            "session_id": active_session_id,
+                            "status": "done",
+                            "s3_key": res.s3_key,
+                            "event_count": res.event_count,
+                            "created_at": utc_now().isoformat(),
+                        }
+                    )
+                except Exception:
+                    store.delete_item(d_pk, d_sk)
+                    raise
+        except Exception as exc:  # noqa: BLE001 - digest failure must not block ending session
+            from core.logging import get_logger, log_event
+
+            log_event(
+                get_logger(__name__),
+                30,
+                "Digest generation failed after ending holiday session",
+                repo_id=repo_id,
+                session_id=active_session_id,
+                error=type(exc).__name__,
+            )
         return CommandResult(
             handled=True,
             command=command,
@@ -360,13 +411,15 @@ def handle_slash_command(
                 session_id=active_session_id,
             )
         a_pk, a_sk = ack_key(repo_id, item_number, sender_login)
+        now_ack = utc_now().isoformat()
         store.put_item(
             {
                 "PK": a_pk,
                 "SK": a_sk,
                 "user": sender_login,
                 "head_sha": live_sha,
-                "at": utc_now().isoformat(),
+                "at": now_ack,
+                "approved_at": now_ack,
             }
         )
         _record_event(

@@ -138,20 +138,13 @@ export interface PullRequestItem {
   /** Authoritative backend policy decision — never override with AI recommendation. */
   policyDecision: Decision;
   executionHistory: ActionProposal[];
+  approvals?: Array<{ user: string | null; headSha: string | null; approvedAt: string | null }>;
+  vetoed?: boolean;
+  mergeEligible?: boolean;
+  mergeExecutionEnabled?: boolean;
 }
 
-export type ActivityEventType =
-  | "webhook_received"
-  | "issue_classified"
-  | "pr_analyzed"
-  | "policy_evaluation"
-  | "action_proposed"
-  | "action_approved"
-  | "action_rejected"
-  | "action_executed"
-  | "merge_performed"
-  | "incident_activated"
-  | "session_changed";
+export type ActivityEventType = string;
 
 export interface ActivityEvent {
   id: string;

@@ -44,6 +44,20 @@ class AppSettings(BaseSettings):
     github_webhook_secret: str = Field(default="", alias="GITHUB_WEBHOOK_SECRET")
     bot_login: str = Field(default="", alias="REPOPILOT_BOT_LOGIN")
 
+    # Dashboard OAuth & session settings (optional until dashboard live mode is enabled)
+    github_oauth_client_id: str = Field(default="", alias="GITHUB_OAUTH_CLIENT_ID")
+    github_oauth_client_secret: str = Field(default="", alias="GITHUB_OAUTH_CLIENT_SECRET")
+    github_oauth_redirect_uri: str = Field(default="", alias="GITHUB_OAUTH_REDIRECT_URI")
+    dashboard_origin: str = Field(default="http://localhost:3000", alias="DASHBOARD_ORIGIN")
+    dashboard_session_ttl_seconds: int = Field(
+        default=24 * 3600, ge=300, alias="DASHBOARD_SESSION_TTL_SECONDS"
+    )
+    cookie_secure: bool = Field(default=False, alias="COOKIE_SECURE")
+    cookie_samesite: str = Field(default="lax", alias="COOKIE_SAMESITE")
+    auth_permission_cache_ttl_seconds: int = Field(
+        default=300, ge=0, alias="AUTH_PERMISSION_CACHE_TTL_SECONDS"
+    )
+
     # Internal scheduling
     internal_tick_secret: str = Field(default="", alias="INTERNAL_TICK_SECRET")
 

@@ -39,6 +39,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     repos,
     selectedRepo,
     setSelectedRepoId,
+    authUser,
+    authLoading,
+    authError,
+    loginUrl,
+    logout,
     theme,
     toggleTheme,
     mockMode,
@@ -130,13 +135,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
           </Link>
 
-          <Link
-            href="/settings"
-            aria-label="Maintainer profile and settings"
-            className="flex h-7 w-7 items-center justify-center rounded-full border border-border bg-canvas text-fg-muted hover:text-fg"
-          >
-            <User className="h-3.5 w-3.5" />
-          </Link>
+          {!mockMode && !authLoading && !authUser ? (
+            <a
+              href={loginUrl}
+              className="rounded-md border border-border bg-fg px-2.5 py-1 text-xs font-medium text-canvas hover:opacity-90"
+            >
+              Sign in with GitHub
+            </a>
+          ) : !mockMode && authUser ? (
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="rounded-md border border-border bg-canvas px-2.5 py-1 text-xs font-medium text-fg-muted hover:text-fg"
+            >
+              {authUser.login} · Sign out
+            </button>
+          ) : (
+            <Link
+              href="/settings"
+              aria-label="Maintainer profile and settings"
+              className="flex h-7 w-7 items-center justify-center rounded-full border border-border bg-canvas text-fg-muted hover:text-fg"
+            >
+              <User className="h-3.5 w-3.5" />
+            </Link>
+          )}
         </div>
       </header>
 
@@ -197,7 +219,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Main Content */}
         <main className="min-w-0 flex-1 bg-canvas px-4 py-5 sm:px-6 lg:px-8">
-          <div className="mx-auto max-w-6xl">{children}</div>
+          <div className="mx-auto max-w-6xl">
+            {!mockMode && authError && (
+              <div className="mb-4 rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+                Backend connection error: {authError}
+              </div>
+            )}
+            {children}
+          </div>
         </main>
       </div>
 

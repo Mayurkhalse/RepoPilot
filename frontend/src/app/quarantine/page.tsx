@@ -1,24 +1,123 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useRepoPilot } from "@/hooks/useRepoPilot";
-import { Badge, Button, Card, CardHeader, Dialog, EmptyState } from "@/components/ui/primitives";
+import { repoPilotApi } from "@/lib/api/client";
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  Dialog,
+  EmptyState,
+  Skeleton,
+} from "@/components/ui/primitives";
 import { formatTimestamp } from "@/lib/utils/format";
 import type { QuarantineItem } from "@/types/repopilot";
 
 export default function QuarantinePage() {
-  const { selectedRepo, quarantineItems, recordQuarantineDecisionLocal } = useRepoPilot();
+  const {
+    selectedRepo,
+    quarantineItems,
+    recordQuarantineDecisionLocal,
+    mockMode,
+    authLoading,
+    authUser,
+    loginUrl,
+    pushToast,
+  } = useRepoPilot();
+  const [liveItems, setLiveItems] = useState<QuarantineItem[]>([]);
+  const [loading, setLoading] = useState(!mockMode);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [inspecting, setInspecting] = useState<QuarantineItem | null>(null);
   const [decisionNote, setDecisionNote] = useState("");
 
-  const items = quarantineItems.filter((q) => q.repoId === selectedRepo.repoId);
+  const loadLiveQuarantine = useCallback(async () => {
+    if (mockMode) return;
+    if (!selectedRepo.repoId) {
+      setLiveItems([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const rows = await repoPilotApi.listQuarantine(selectedRepo.repoId);
+      setLiveItems(rows);
+    } catch (err) {
+      setLiveItems([]);
+      setError(err instanceof Error ? err.message : "Failed to load quarantine queue");
+    } finally {
+      setLoading(false);
+    }
+  }, [mockMode, selectedRepo.repoId]);
 
-  function handleDecision(decision: "approved" | "rejected") {
+  useEffect(() => {
+    if (!mockMode) {
+      void loadLiveQuarantine();
+    }
+  }, [mockMode, loadLiveQuarantine]);
+
+  const items = mockMode
+    ? quarantineItems.filter((q) => q.repoId === selectedRepo.repoId)
+    : liveItems;
+
+  async function handleDecision(decision: "approved" | "rejected") {
     if (!inspecting || !inspecting.allowsHumanApproval) return;
-    recordQuarantineDecisionLocal(inspecting.id, decision, decisionNote.trim());
-    setInspecting(null);
-    setDecisionNote("");
+    const note = decisionNote.trim();
+    if (mockMode) {
+      recordQuarantineDecisionLocal(inspecting.id, decision, note);
+      setInspecting(null);
+      setDecisionNote("");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const apiDecision = decision === "approved" ? "release" : "reject";
+      const res = await repoPilotApi.decideQuarantine(
+        selectedRepo.repoId,
+        inspecting.id,
+        apiDecision,
+        note
+      );
+      pushToast({
+        tone: apiDecision === "release" ? "warning" : "info",
+        title: `Item ${res.state.toLowerCase()}`,
+        description: res.requiresRescreen
+          ? "Item released for mandatory rescreening before any privileged action."
+          : "Decision recorded on the backend.",
+      });
+      setInspecting(null);
+      setDecisionNote("");
+      await loadLiveQuarantine();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to record quarantine decision";
+      setError(msg);
+      pushToast({ tone: "danger", title: "Decision failed", description: msg });
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  if (!mockMode && !authLoading && !authUser) {
+    return (
+      <EmptyState
+        title="Sign in to view quarantine queue"
+        description="Authenticate with GitHub to review held items."
+        action={
+          <a
+            href={loginUrl}
+            className="inline-flex rounded-md border border-border bg-fg px-3 py-1.5 text-xs font-medium text-canvas hover:opacity-90"
+          >
+            Sign in with GitHub
+          </a>
+        }
+      />
+    );
   }
 
   return (
@@ -30,10 +129,21 @@ export default function QuarantinePage() {
             Actions held by deterministic policy. Hard security floors cannot be overridden in RepoPilot.
           </p>
         </div>
-        <Badge tone="attention">Mock mode · no GitHub write executed</Badge>
+        {mockMode && <Badge tone="attention">Mock mode · no GitHub write executed</Badge>}
       </div>
 
-      {items.length === 0 ? (
+      {error && (
+        <div className="rounded-md border border-danger/40 bg-danger-subtle p-3 text-xs text-danger">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="space-y-3">
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+      ) : items.length === 0 ? (
         <EmptyState
           icon={<ShieldCheck className="h-6 w-6" />}
           title="Quarantine queue is empty"
@@ -117,30 +227,32 @@ export default function QuarantinePage() {
         open={inspecting !== null}
         title={inspecting ? `Inspect ${inspecting.target} (${inspecting.policyRule})` : ""}
         description="Human review never bypasses hard security restrictions or backend authorization."
-        onClose={() => setInspecting(null)}
+        onClose={() => !submitting && setInspecting(null)}
       >
         {inspecting && (
           <div className="space-y-3 text-xs">
             <div className="rounded-md border border-border bg-canvas-subtle p-3">
               <p className="font-semibold text-fg">Proposed payload</p>
               <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px] text-fg-muted">
-                {inspecting.proposedPayload}
+                {inspecting.proposedPayload || "(empty)"}
               </pre>
             </div>
 
-            <div>
-              <p className="font-semibold text-fg">Policy evidence</p>
-              <ul className="mt-1 list-disc space-y-1 pl-4 text-fg-muted">
-                {inspecting.evidenceSummary.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </div>
+            {inspecting.evidenceSummary.length > 0 && (
+              <div>
+                <p className="font-semibold text-fg">Policy evidence</p>
+                <ul className="mt-1 list-disc space-y-1 pl-4 text-fg-muted">
+                  {inspecting.evidenceSummary.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {inspecting.allowsHumanApproval && inspecting.status === "pending" ? (
               <div className="space-y-2 border-t border-border pt-3">
                 <label className="block font-medium text-fg" htmlFor="decision-note">
-                  Decision note (recorded in mock audit state)
+                  Decision note
                 </label>
                 <textarea
                   id="decision-note"
@@ -155,11 +267,21 @@ export default function QuarantinePage() {
                     <AlertTriangle className="h-3.5 w-3.5" /> Releasing triggers mandatory rescreening
                   </span>
                   <div className="flex gap-2">
-                    <Button size="sm" variant="danger" onClick={() => handleDecision("rejected")}>
-                      Reject
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={submitting}
+                      onClick={() => void handleDecision("rejected")}
+                    >
+                      {submitting ? "Saving…" : "Reject"}
                     </Button>
-                    <Button size="sm" variant="primary" onClick={() => handleDecision("approved")}>
-                      Approve for rescreen (mock)
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={submitting}
+                      onClick={() => void handleDecision("approved")}
+                    >
+                      {submitting ? "Saving…" : "Release for rescreen"}
                     </Button>
                   </div>
                 </div>

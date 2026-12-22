@@ -9,8 +9,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api import router as api_router
+from app.auth import AuthStore
 from app.container import BackendContainer, build_container
 from app.settings import AppSettings
 from app.worker import DurableJobWorker
@@ -41,6 +44,10 @@ def create_app(
     job_queue: Any | None = None,
     pool: Any | None = None,
     worker: DurableJobWorker | None = None,
+    auth_store: AuthStore | None = None,
+    oauth_exchange_fn: Any | None = None,
+    perm_checker: Any | None = None,
+    pr_lookup_fn: Any | None = None,
 ) -> FastAPI:
     """Create the FastAPI application with injectable adapters for testing."""
     cfg = settings or AppSettings()
@@ -54,6 +61,7 @@ def create_app(
             object_store=object_store,
             job_queue=job_queue,
             worker=worker,
+            auth_store=auth_store,
         )
         app.state.container = container
         app.state.settings = container.settings
@@ -63,6 +71,63 @@ def create_app(
         app.state.job_queue = container.job_queue
         app.state.llm_client = container.llm_client
         app.state.worker = container.worker
+        app.state.auth_store = container.auth_store
+        app.state.oauth_exchange_fn = oauth_exchange_fn
+        if perm_checker is not None:
+            app.state.perm_checker = perm_checker
+        elif container.token_provider is not None:
+            tp = container.token_provider
+
+            def _default_perm_checker(
+                *,
+                repo_id: str,
+                full_name: str,
+                installation_id: int,
+                login: str,
+            ) -> str:
+                from core.github_client import GitHubRESTClient
+
+                del repo_id
+                token = tp.get_token(
+                    installation_id,
+                    permissions={"metadata": "read", "pull_requests": "read"},
+                )
+                gh = GitHubRESTClient(token)
+                try:
+                    return gh.get_user_permission(full_name, login).lower()
+                finally:
+                    gh.close()
+
+            app.state.perm_checker = _default_perm_checker
+        else:
+            app.state.perm_checker = None
+
+        if pr_lookup_fn is not None:
+            app.state.pr_lookup_fn = pr_lookup_fn
+        elif container.token_provider is not None:
+            tp_pr = container.token_provider
+
+            def _default_pr_lookup(
+                *,
+                full_name: str,
+                installation_id: int,
+                pr_number: int,
+            ) -> dict[str, Any]:
+                from core.github_client import GitHubRESTClient
+
+                token = tp_pr.get_token(
+                    installation_id,
+                    permissions={"metadata": "read", "pull_requests": "read"},
+                )
+                gh = GitHubRESTClient(token)
+                try:
+                    return gh.get_pull_request(full_name, pr_number)
+                finally:
+                    gh.close()
+
+            app.state.pr_lookup_fn = _default_pr_lookup
+        else:
+            app.state.pr_lookup_fn = None
         if container.worker is not None:
             container.worker.start()
         try:
@@ -71,6 +136,15 @@ def create_app(
             container.close()
 
     app = FastAPI(title="RepoPilot API", version="0.1.0", lifespan=lifespan)
+    if cfg.dashboard_origin.strip():
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=[cfg.dashboard_origin.strip()],
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "X-CSRF-Token", "Authorization"],
+        )
+    app.include_router(api_router)
 
     @app.get("/healthz")
     def healthz(request: Request) -> JSONResponse:
@@ -175,6 +249,11 @@ def create_app(
             requeued, dead = active_queue.reclaim_expired_leases()
         if active_store is not None and hasattr(active_store, "purge_expired"):
             kv_purged, ctr_purged = active_store.purge_expired()
+        active_auth = getattr(request.app.state, "auth_store", None)
+        oauth_states_purged = 0
+        sessions_purged = 0
+        if active_auth is not None and hasattr(active_auth, "purge_expired"):
+            oauth_states_purged, sessions_purged = active_auth.purge_expired()
         return JSONResponse(
             status_code=200,
             content={
@@ -183,6 +262,8 @@ def create_app(
                 "leases_dead": dead,
                 "kv_purged": kv_purged,
                 "counters_purged": ctr_purged,
+                "oauth_states_purged": oauth_states_purged,
+                "sessions_purged": sessions_purged,
             },
         )
 

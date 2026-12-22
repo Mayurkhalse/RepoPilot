@@ -28,6 +28,23 @@ export class BackendNotConnectedError extends Error {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export interface AuthUser {
+  userId: number;
+  login: string;
+  avatarUrl: string;
+  csrfToken: string;
+  expiresAt: string;
+}
+
 export function getDataMode(): DataMode {
   return process.env.NEXT_PUBLIC_DATA_MODE === "live" ? "live" : "mock";
 }
@@ -36,50 +53,176 @@ export function isMockMode(): boolean {
   return getDataMode() === "mock";
 }
 
+export function getApiBaseUrl(): string {
+  return (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+}
+
+let _csrfToken = "";
+
+export function setCsrfToken(token: string): void {
+  _csrfToken = token;
+}
+
+async function requestJson<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const method = (options.method || "GET").toUpperCase();
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && _csrfToken) {
+    headers.set("X-CSRF-Token", _csrfToken);
+  }
+  const resp = await fetch(`${getApiBaseUrl()}${path}`, {
+    ...options,
+    method,
+    headers,
+    credentials: "include",
+  });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errBody = (await resp.json()) as { detail?: string; error?: string };
+      detail = errBody.detail || errBody.error || detail;
+    } catch {
+      // keep status text
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  return (await resp.json()) as T;
+}
+
+export function getGitHubLoginUrl(nextPath = "/"): string {
+  return `${getApiBaseUrl()}/api/auth/login?next=${encodeURIComponent(nextPath)}`;
+}
+
 /**
  * Typed data-provider interface.
- * Live REST endpoints are intentionally NOT invented here; the current AWS backend
- * exposes only POST /webhooks/github (see docs/FRONTEND_IMPLEMENTATION.md).
+ * In `live` mode, calls the authenticated FastAPI backend under `/api/*` and NEVER
+ * falls back silently to mock data.
  */
 export const repoPilotApi = {
+  async getMe(): Promise<AuthUser> {
+    const res = await requestJson<{ user: AuthUser }>("/api/auth/me");
+    setCsrfToken(res.user.csrfToken);
+    return res.user;
+  },
+
+  async logout(): Promise<void> {
+    await requestJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
+    setCsrfToken("");
+  },
+
   async listRepos(): Promise<Repo[]> {
-    if (!isMockMode()) throw new BackendNotConnectedError("listRepos");
-    return MOCK_REPOS;
+    if (isMockMode()) return MOCK_REPOS;
+    const res = await requestJson<{ repos: Repo[] }>("/api/repos");
+    return res.repos;
   },
 
   async listIssues(repoId: string): Promise<IssueItem[]> {
-    if (!isMockMode()) throw new BackendNotConnectedError("listIssues");
-    return MOCK_ISSUES.filter((i) => i.repoId === repoId);
+    if (isMockMode()) return MOCK_ISSUES.filter((i) => i.repoId === repoId);
+    const res = await requestJson<{ issues: IssueItem[] }>(
+      `/api/repos/${encodeURIComponent(repoId)}/issues`
+    );
+    return res.issues;
   },
 
   async listPullRequests(repoId: string): Promise<PullRequestItem[]> {
-    if (!isMockMode()) throw new BackendNotConnectedError("listPullRequests");
-    return MOCK_PRS.filter((p) => p.repoId === repoId);
+    if (isMockMode()) return MOCK_PRS.filter((p) => p.repoId === repoId);
+    const res = await requestJson<{ pullRequests: PullRequestItem[] }>(
+      `/api/repos/${encodeURIComponent(repoId)}/pull-requests`
+    );
+    return res.pullRequests;
   },
 
   async listActivity(repoId: string): Promise<ActivityEvent[]> {
-    if (!isMockMode()) throw new BackendNotConnectedError("listActivity");
-    return MOCK_ACTIVITY.filter((e) => e.repoId === repoId).sort(
-      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    if (isMockMode()) {
+      return MOCK_ACTIVITY.filter((e) => e.repoId === repoId).sort(
+        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+      );
+    }
+    const res = await requestJson<{ events: ActivityEvent[] }>(
+      `/api/repos/${encodeURIComponent(repoId)}/activity`
     );
+    return res.events;
   },
 
   async listQuarantine(repoId: string): Promise<QuarantineItem[]> {
-    if (!isMockMode()) throw new BackendNotConnectedError("listQuarantine");
-    return MOCK_QUARANTINE.filter((q) => q.repoId === repoId);
+    if (isMockMode()) return MOCK_QUARANTINE.filter((q) => q.repoId === repoId);
+    const res = await requestJson<{ items: QuarantineItem[] }>(
+      `/api/repos/${encodeURIComponent(repoId)}/quarantine`
+    );
+    return res.items;
+  },
+
+  async decideQuarantine(
+    repoId: string,
+    itemId: string,
+    decision: "release" | "reject",
+    note = ""
+  ): Promise<{ ok: boolean; state: string; requiresRescreen: boolean }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/quarantine/${encodeURIComponent(itemId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ decision, note }),
+    });
   },
 
   async getPolicy(repoId: string): Promise<PolicyConfig> {
-    if (!isMockMode()) throw new BackendNotConnectedError("getPolicy");
-    const policy = MOCK_POLICIES[repoId] ?? MOCK_POLICIES["842103941"];
-    if (!policy) throw new Error(`Missing mock policy for repo ${repoId}`);
-    return policy;
+    if (isMockMode()) {
+      const policy = MOCK_POLICIES[repoId] ?? MOCK_POLICIES["842103941"];
+      if (!policy) throw new Error(`Missing mock policy for repo ${repoId}`);
+      return policy;
+    }
+    const res = await requestJson<{ policy: PolicyConfig }>(
+      `/api/repos/${encodeURIComponent(repoId)}/policy`
+    );
+    return res.policy;
+  },
+
+  async updatePolicy(repoId: string, policy: Record<string, unknown>): Promise<PolicyConfig> {
+    const res = await requestJson<{ ok: boolean; policy: PolicyConfig }>(
+      `/api/repos/${encodeURIComponent(repoId)}/policy`,
+      { method: "PUT", body: JSON.stringify(policy) }
+    );
+    return res.policy;
   },
 
   async getSession(repoId: string): Promise<SessionInfo> {
-    if (!isMockMode()) throw new BackendNotConnectedError("getSession");
-    const session = MOCK_SESSIONS[repoId] ?? MOCK_SESSIONS["842103941"];
-    if (!session) throw new Error(`Missing mock session for repo ${repoId}`);
-    return session;
+    if (isMockMode()) {
+      const session = MOCK_SESSIONS[repoId] ?? MOCK_SESSIONS["842103941"];
+      if (!session) throw new Error(`Missing mock session for repo ${repoId}`);
+      return session;
+    }
+    const res = await requestJson<{ session: SessionInfo }>(
+      `/api/repos/${encodeURIComponent(repoId)}/session`
+    );
+    return res.session;
+  },
+
+  async mutateSession(
+    repoId: string,
+    action: "start" | "stop" | "status",
+    backOn?: string
+  ): Promise<{ ok: boolean; active: boolean; sessionId: string | null }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/session`, {
+      method: "POST",
+      body: JSON.stringify({ action, back_on: backOn ?? null }),
+    });
+  },
+
+  async approvePr(repoId: string, prNumber: number, headSha?: string): Promise<{ ok: boolean; headSha: string }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ head_sha: headSha ?? null }),
+    });
+  },
+
+  async vetoPr(repoId: string, prNumber: number, reason = "Vetoed from dashboard"): Promise<{ ok: boolean }> {
+    return requestJson(`/api/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/veto`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
   },
 };
